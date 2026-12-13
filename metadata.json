@@ -1,21 +1,22 @@
 {
-  "id": "orca-keycap-clicker-studio",
   "name": "Orca Keycap & Clicker Studio",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "author": "sevenlabs3d",
-  "description": "100% offline parametric Cherry MX Keycap (Cherry/OEM/DSA/XDA, 1u-6.25u, WASD/Arrows batch, Shine-Through RGB), Textured Snap-Fit Fidget Clicker (1x1-2x2, NFC), Multicolor PNG/JPG Character Clicker, 3D-Printable MX Switches (100% Plastic Click + 10mm Pen-Spring), and MX Stem Fit Tester.",
-  "license": "MIT",
-  "entry": "orca_keycap_clicker_studio_any.py",
+  "description": "100% offline Keycap & MX Fidget Clicker studio powered by manifold3d, contourpy, shapely, rectpack & fonttools: 1-click recipes, Cherry/OEM/DSA/XDA keycaps, textured MX clickers, smooth Character Clickers, 3D-printed MX switches & Fit Tester.",
+  "entry_point": "orca_keycap_clicker_studio_any.py",
   "min_orcaslicer_version": "2.5.0",
+  "platforms": [
+    "windows",
+    "macos",
+    "linux"
+  ],
   "tags": [
     "keycap",
-    "clicker",
-    "fidget",
+    "fidget-clicker",
     "cherry-mx",
-    "3d-printed-switch",
     "multicolor",
     "3mf",
-    "offline",
-    "sevenlabs3d"
+    "manifold3d",
+    "offline"
   ]
 }

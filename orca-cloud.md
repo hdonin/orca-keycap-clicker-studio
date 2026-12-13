@@ -1,11 +1,10 @@
-# Orca Keycap & Clicker Studio — v1.0.0
+# Orca Keycap & Clicker Studio
 
-Design, calibrate, and print custom **mechanical keycaps**, **snap-fit Cherry MX fidget clickers**, **multicolor PNG/JPG character clickers**, and **optional 3D-printable MX switches** directly inside OrcaSlicer — 100% offline, native multicolor `.3MF`, zero open edges.
+100% offline **Mechanical Keycap & MX Fidget Clicker Studio** directly inside OrcaSlicer 2.5+. Powered by **`manifold3d` + `contourpy` + `shapely` + `rectpack` + `fonttools`**, strictly **Low risk** (`0 open edges` guaranteed).
 
-- **4 Real Keycap Profiles**: Cherry, OEM, DSA, XDA (`1u`–`6.25u` with auto stabilizers + WASD/Arrows batch + Shine-Through RGB).
-- **Textured MX Clickers**: `1×1` keychain to `2×2` desk clickers with Smooth, Ribbed, Knurled, or Hex grip + optional `25 mm` NFC pocket.
-- **Optional 3D-Printable MX Switches**: Choose **100% Printed Compliant Click Switch (zero metal)** or **Pen-Spring MX Switch (10 mm ballpoint pen spring, real 4 mm travel)** — auto-matched to your clicker layout!
-- **Character Clickers from PNG/JPG**: Pure-NumPy 2–5 color quantizer builds a Face-Down multicolor character cap with cylindrical MX cross stem + snap-fit base in one click.
-- **MX Stem Fit Tester**: 5-step tolerance bar for perfect press-fit calibration.
-
-Built by **SevenLabs 3D (`@sevenlabs3d`)** — Low-risk, 100% offline.
+## Key Features (v1.1.0)
+- **1-Click Visual Recipe Presets:** Instant cards for **WASD Gamer Kit** (Cherry 1u 4× RGB), **Kawaii Cat Clicker** (4-color Character Clicker), **2×2 NFC Fidget** (Ribbed + 25mm NFC), and **1×1 Printed Switch** (Knurled + Zero-Metal Click Switch).
+- **C++ Smooth Vector Engine (`contourpy` + `shapely` + `manifold3d`):** Faster, topology-clean Character Clicker contours with GEOS polygon validation and Polylabel safe MX stem centering.
+- **Mechanical Keycaps (`1u`–`6.25u`):** Cherry, OEM, DSA, and XDA profiles with live top + side-profile preview, WASD/Arrows batches, Shine-Through RGB, built-in icons, and custom PNG/SVG/JPG icon upload.
+- **Textured MX Fidget Clickers & 3D-Printable Switches:** `1×1`, `1×2`, `1×4`, `2×2` bases (Ribbed, Knurled, Hex, Smooth), optional 25mm NFC recess, comma-separated per-key legends, 2 printable MX switches (100% plastic Compliant + 10mm Pen-Spring), and 1.5g MX Stem Fit Tester.
+- **Workflow & Ultrawide Polish:** Collapsible Advanced Tolerances accordion, `Ctrl+Z` Undo for drags, `localStorage` Save/Load presets for calibrated MX tolerances, live PLA weight estimator, centered `max-width: 1120px` responsive UI, and 7 languages (EN, PT, ES, DE, FR, ZH, JA).

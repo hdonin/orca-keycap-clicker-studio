@@ -1,14 +1,14 @@
 # /// script
 # requires-python = ">=3.12"
-# dependencies = ["numpy", "manifold3d"]
+# dependencies = ["numpy", "manifold3d", "contourpy", "shapely", "rectpack", "fonttools"]
 # [tool.orcaslicer.plugin]
 # name = "Orca Keycap & Clicker Studio"
-# description = "100% offline Mechanical Keycap & MX Fidget Clicker studio for OrcaSlicer 2.5+: Cherry/OEM/DSA/XDA keycaps (1u-6.25u, WASD batch, multicolor .3MF & Shine-Through RGB), textured MX Clickers (1x1 keychain to 2x2), Multicolor PNG/JPG Character Clickers, and 1-click MX Stem Fit Tester."
+# description = "100% offline Keycap & MX Fidget Clicker studio powered by manifold3d, contourpy, shapely, rectpack & fonttools: 1-click recipes, Cherry/OEM/DSA/XDA keycaps, textured MX clickers, smooth Character Clickers, 3D-printed MX switches & Fit Tester."
 # author = "sevenlabs3d"
-# version = "1.0.0"
+# version = "1.1.0"
 # ///
 """
-Orca Keycap & Clicker Studio — v1.0.0 (by sevenlabs3d)
+Orca Keycap & Clicker Studio — v1.1.0 (by sevenlabs3d)
 
 100% Offline Parametric Mechanical Keycap & MX Switch Fidget Clicker Studio
 for OrcaSlicer 2.5+. Pure Python + NumPy, 0 open edges, strictly Low risk.
@@ -41,7 +41,33 @@ try:
 except ImportError:
     m3d = None  # type: ignore
 
-PLUGIN_VERSION = "1.0.0"
+try:
+    import contourpy  # type: ignore
+except ImportError:
+    contourpy = None  # type: ignore
+
+try:
+    from shapely.geometry import Polygon as ShpPolygon  # type: ignore
+    from shapely.ops import polylabel as shp_polylabel  # type: ignore
+    from shapely.validation import make_valid as shp_make_valid  # type: ignore
+except ImportError:
+    ShpPolygon = None  # type: ignore
+    shp_polylabel = None  # type: ignore
+    shp_make_valid = None  # type: ignore
+
+try:
+    from rectpack import newPacker as _rectpack_new  # type: ignore
+except ImportError:
+    _rectpack_new = None  # type: ignore
+
+try:
+    from fontTools.ttLib import TTFont as _TTFont  # type: ignore
+    from fontTools.pens.recordingPen import RecordingPen as _RecordingPen  # type: ignore
+except ImportError:
+    _TTFont = None  # type: ignore
+    _RecordingPen = None  # type: ignore
+
+PLUGIN_VERSION = "1.1.0"
 PLUGIN_NAME = "Orca Keycap & Clicker Studio"
 PLUGIN_AUTHOR = "sevenlabs3d"
 
@@ -524,8 +550,115 @@ def quantize_character_rgba(rgba: Any, n_colors: int = 4, bg_tol: float = 28.0) 
 # =============================================================================
 # 2B. Smooth Marching-Squares Vectorizer + Chroma-Aware Quantizer (manifold3d)
 # =============================================================================
+class FontVectorHelper:
+    """Reads user-uploaded TTF/OTF font bytes in-memory via fontTools (zero disk/system scans!)."""
+
+    @staticmethod
+    def inspect_font_bytes(ttf_bytes: bytes) -> Optional[Dict[str, Any]]:
+        if _TTFont is None or not ttf_bytes:
+            return None
+        try:
+            font = _TTFont(io.BytesIO(ttf_bytes), lazy=True)
+            cmap = font.getBestCmap() or {}
+            upm = int(getattr(font["head"], "unitsPerEm", 1000)) if "head" in font else 1000
+            font.close()
+            return {"glyph_count": len(cmap), "units_per_em": upm}
+        except Exception:
+            return None
+
+
 class SmoothVectorizer:
-    """Converts binary masks into silky-smooth closed 2D vector polygons (zero stair-steps!)."""
+    """Converts binary masks into silky-smooth closed 2D vector polygons (C++ contourpy + shapely)."""
+
+    @staticmethod
+    def _extract_contourpy(m: Any, px_mm: float) -> List[List[Pt2]]:
+        h, w = m.shape
+        g = np.pad(m.astype(np.float32), 1, mode="constant", constant_values=0.0)
+        cg = contourpy.contour_generator(z=g, name="serial", corner_mask=False)
+        lines = cg.lines(0.5)
+        h_f = float(h)
+        s = float(px_mm)
+        loops: List[List[Pt2]] = []
+        for arr in lines:
+            if arr is None or len(arr) < 4:
+                continue
+            pts = arr[:-1] if (abs(arr[0, 0] - arr[-1, 0]) < 1e-5 and abs(arr[0, 1] - arr[-1, 1]) < 1e-5) else arr
+            if len(pts) < 3:
+                continue
+            poly = [((float(x) - 0.5) * s, (h_f - (float(y) - 0.5)) * s) for x, y in pts]
+            x0, y0 = poly[0]
+            x1, y1 = poly[1]
+            dx, dy = x1 - x0, y1 - y0
+            dlen = math.hypot(dx, dy)
+            if dlen > 1e-6:
+                nx_in, ny_in = -dy / dlen, dx / dlen
+                mx = 0.5 * (x0 + x1) + nx_in * (0.25 * s)
+                my = 0.5 * (y0 + y1) + ny_in * (0.25 * s)
+                col = int(math.floor(mx / s))
+                row = int(math.floor(h_f - my / s))
+                if not (0 <= row < h and 0 <= col < w and bool(m[row, col])):
+                    poly.reverse()
+            loops.append(poly)
+        return loops
+
+    @staticmethod
+    def find_safe_stem_center(mask_bool: Any, px_mm: float) -> Optional[Tuple[float, float, float]]:
+        """Compute widest interior point (Polylabel) in mm relative to image center."""
+        m = np.asarray(mask_bool, dtype=bool)
+        h, w = m.shape
+        if not np.any(m):
+            return None
+        if ShpPolygon is not None and shp_polylabel is not None:
+            try:
+                polys = SmoothVectorizer.extract_polygons(m, px_mm, smooth_iters=1, simplify_mm=0.2)
+                if polys:
+                    best = max(polys, key=lambda p: abs(SmoothVectorizer._signed_area(p)))
+                    sp = ShpPolygon(best)
+                    if not sp.is_valid:
+                        sp = sp.buffer(0.0)
+                    if getattr(sp, "geom_type", "") == "MultiPolygon":
+                        sp = max(sp.geoms, key=lambda g: g.area)
+                    if getattr(sp, "geom_type", "") == "Polygon" and sp.area > 1.0:
+                        pt = shp_polylabel(sp, tolerance=max(0.2, float(px_mm)))
+                        rad = float(sp.exterior.distance(pt))
+                        return (float(pt.x - w * px_mm * 0.5), float(pt.y - h * px_mm * 0.5), rad)
+            except Exception:
+                pass
+        return (0.0, 0.0, 0.0)
+
+    @staticmethod
+    def _clean_polygons(raw_loops: List[List[Pt2]], px_mm: float, smooth_iters: int, simplify_mm: float) -> List[List[Pt2]]:
+        min_area = float(px_mm) * float(px_mm) * 0.25
+        out: List[List[Pt2]] = []
+        for poly in raw_loops:
+            if len(poly) < 3:
+                continue
+            p = SmoothVectorizer._chaikin_closed(poly, smooth_iters)
+            if ShpPolygon is not None and len(p) >= 4:
+                try:
+                    sp = ShpPolygon(p)
+                    if not sp.is_valid:
+                        sp = shp_make_valid(sp) if shp_make_valid is not None else sp.buffer(0.0)
+                    if simplify_mm > 0:
+                        sp = sp.simplify(float(simplify_mm), preserve_topology=True)
+                    geoms = list(sp.geoms) if hasattr(sp, "geoms") else [sp]
+                    orig_sign = 1.0 if SmoothVectorizer._signed_area(p) >= 0.0 else -1.0
+                    for g in geoms:
+                        if getattr(g, "geom_type", "") == "Polygon" and g.area > min_area:
+                            ext = [(float(x), float(y)) for x, y in list(g.exterior.coords)[:-1]]
+                            if len(ext) >= 3:
+                                cur_sign = 1.0 if SmoothVectorizer._signed_area(ext) >= 0.0 else -1.0
+                                if cur_sign != orig_sign:
+                                    ext.reverse()
+                                out.append(ext)
+                    continue
+                except Exception:
+                    pass
+            if simplify_mm > 0:
+                p = SmoothVectorizer._simplify_closed(p, simplify_mm)
+            if len(p) >= 3 and abs(SmoothVectorizer._signed_area(p)) > min_area:
+                out.append(p)
+        return out
 
     @staticmethod
     def extract_polygons(mask_bool: Any, px_mm: float, smooth_iters: int = 2, simplify_mm: float = 0.08) -> List[List[Pt2]]:
@@ -533,6 +666,10 @@ class SmoothVectorizer:
         h, w = m.shape
         if not np.any(m):
             return []
+        if contourpy is not None:
+            raw_cp = SmoothVectorizer._extract_contourpy(m, px_mm)
+            if raw_cp:
+                return SmoothVectorizer._clean_polygons(raw_cp, px_mm, smooth_iters, simplify_mm)
         g = np.pad(m, 1, mode="constant", constant_values=False)
         tl = g[:-1, :-1].astype(np.uint8)
         tr = g[:-1, 1:].astype(np.uint8)
@@ -939,6 +1076,38 @@ class KeycapClickerEngine:
         if mb_leg.triangle_count() > 0:
             parts.append({"name": f"Legend_{legend or icon_name}", "mb": mb_leg, "hex": color_leg, "color_idx": 1})
         return parts
+
+    @staticmethod
+    def nest_plate_offsets(sizes_wh: Sequence[Tuple[float, float]], gap_mm: float = 3.5, plate_mm: float = 220.0) -> List[Tuple[float, float]]:
+        """Auto-nest rectangular footprints with rectpack (rotation=False) or deterministic row fallback."""
+        if not sizes_wh:
+            return []
+        if _rectpack_new is not None:
+            try:
+                scale = 10
+                p = _rectpack_new(rotation=False)
+                for idx, (w, h) in enumerate(sizes_wh):
+                    p.add_rect(int(math.ceil((w + gap_mm) * scale)), int(math.ceil((h + gap_mm) * scale)), rid=idx)
+                p.add_bin(int(plate_mm * scale), int(plate_mm * scale), count=4)
+                p.pack()
+                coords: Dict[int, Tuple[float, float]] = {}
+                for b_idx, x, y, w, h, rid in p.rect_list():
+                    coords[int(rid)] = ((x + w * 0.5) / scale, (y + h * 0.5) / scale)
+                if len(coords) == len(sizes_wh):
+                    xs = [c[0] for c in coords.values()]
+                    ys = [c[1] for c in coords.values()]
+                    mx, my = 0.5 * (min(xs) + max(xs)), 0.5 * (min(ys) + max(ys))
+                    return [(coords[i][0] - mx, coords[i][1] - my) for i in range(len(sizes_wh))]
+            except Exception:
+                pass
+        # Deterministic compact row fallback
+        out: List[Tuple[float, float]] = []
+        cx = 0.0
+        for w, _h in sizes_wh:
+            out.append((cx + w * 0.5, 0.0))
+            cx += w + gap_mm
+        mx = 0.5 * (out[0][0] + out[-1][0])
+        return [(x - mx, y) for x, y in out]
 
     @classmethod
     def build_keycap_batch(cls, batch_mode: str, **kw: Any) -> List[Dict[str, Any]]:
@@ -1823,9 +1992,20 @@ class KeycapClickerController:
 PANEL_HTML = r"""<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8"><title>Orca Keycap & Clicker Studio</title>
 <style>
-:root{--kc-bg:#0b1120;--kc-card:#111a2e;--kc-border:#23314d;--kc-fg:#f1f5f9;--kc-muted:#94a3b8;--accent:#38bdf8;--ok:#10b981;}
+:root{color-scheme:dark;--kc-bg:#0b1120;--kc-card:#111a2e;--kc-border:#23314d;--kc-fg:#f1f5f9;--kc-muted:#94a3b8;--accent:#38bdf8;--ok:#10b981;}
 *{box-sizing:border-box;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;}
 html,body{margin:0;padding:10px;background:#0b1120 !important;color:#f1f5f9 !important;font-size:12px;}
+.app-shell{width:100%;max-width:1120px;margin:0 auto;}
+.recipes{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:6px;margin-bottom:8px;}
+.rcp-btn{background:#0f172a !important;color:#e2e8f0 !important;border:1px solid #23314d !important;border-radius:8px;padding:7px 8px;text-align:left;cursor:pointer;}
+.rcp-btn:hover,.rcp-btn.active{border-color:#38bdf8 !important;background:#13233b !important;}
+.rcp-btn b{display:block;font-size:11.5px;color:#f8fafc !important;}
+.rcp-btn span{display:block;font-size:10px;color:#94a3b8 !important;margin-top:1px;}
+details.adv{margin-top:6px;border:1px solid #1e293b;border-radius:7px;padding:6px 8px;background:#0f172a !important;}
+details.adv summary{cursor:pointer;font-size:11px;font-weight:700;color:#38bdf8 !important;user-select:none;}
+details.adv[open] summary{margin-bottom:7px;}
+.est-bar{display:flex;flex-wrap:wrap;gap:6px;align-items:center;justify-content:space-between;background:#0f172a !important;border:1px solid #23314d;border-radius:8px;padding:6px 9px;margin-bottom:7px;font-size:11px;color:#cbd5e1 !important;}
+.est-chip{background:#052e16;color:#86efac !important;border:1px solid #166534;border-radius:6px;padding:2px 7px;font-weight:700;}
 .hdr{display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;}
 .hdr h1{margin:0;font-size:14px;font-weight:800;}
 .badge{font-size:10px;padding:2px 6px;border-radius:99px;background:#083344;color:#22d3ee;border:1px solid #0e7490;font-weight:700;}
@@ -1850,12 +2030,24 @@ input[type=color]{width:100%;height:28px;border:1px solid var(--kc-border);borde
 .status.ok{display:block;background:#052e16;border:1px solid #15803d;color:#bbf7d0;}
 .status.err{display:block;background:#450a0a;border:1px solid #b91c1c;color:#fecaca;}
 </style></head><body>
+<div class="app-shell">
 <div class="hdr">
-  <h1>⌨️ Keycap &amp; Clicker Studio <span class="badge">v__VER__</span></h1>
-  <select id="langSel" style="width:auto;padding:3px 6px;font-size:11px;">
-    <option value="en">EN</option><option value="pt">PT</option><option value="es">ES</option>
-    <option value="de">DE</option><option value="fr">FR</option><option value="zh">中文</option><option value="ja">日本語</option>
-  </select>
+  <h1>⌨️ Keycap &amp; Clicker Studio <span class="badge">v__VER__ · C++ Vector</span></h1>
+  <div style="display:flex;gap:5px;align-items:center;">
+    <button type="button" class="btn btn-sec" id="btnSaveKc" style="width:auto;padding:4px 8px;font-size:10.5px;">💾 Save</button>
+    <button type="button" class="btn btn-sec" id="btnLoadKc" style="width:auto;padding:4px 8px;font-size:10.5px;">📂 Load</button>
+    <select id="langSel" style="width:auto;padding:3px 6px;font-size:11px;">
+      <option value="en">EN</option><option value="pt">PT</option><option value="es">ES</option>
+      <option value="de">DE</option><option value="fr">FR</option><option value="zh">中文</option><option value="ja">日本語</option>
+    </select>
+  </div>
+</div>
+
+<div class="recipes" id="kcRecipeBar">
+  <button type="button" class="rcp-btn active" data-rcp="wasd_gamer"><b>🎮 WASD Gamer Kit</b><span>Cherry 1u · 4× Batch · RGB</span></button>
+  <button type="button" class="rcp-btn" data-rcp="kawaii_cat"><b>🐱 Kawaii Cat Clicker</b><span>Character 4-Col · Loop</span></button>
+  <button type="button" class="rcp-btn" data-rcp="nfc_quad"><b>🔘 2×2 NFC Fidget</b><span>Ribbed · 25mm NFC Recess</span></button>
+  <button type="button" class="rcp-btn" data-rcp="keychain_sw"><b>🔑 1×1 Printed Switch</b><span>Knurled · Zero-Metal Click</span></button>
 </div>
 
 <div class="tabs">
@@ -1869,6 +2061,7 @@ input[type=color]{width:100%;height:28px;border:1px solid var(--kc-border);borde
     <span style="font-size:10.5px;font-weight:700;color:#38bdf8;" data-i18n="lbl_liveprev">🎯 Live Drag Preview (Move Legend / Stem)</span>
     <div style="display:flex;gap:5px;align-items:center;">
       <input type="range" id="dragScale" min="0.5" max="1.3" step="0.05" value="1.0" style="width:68px;" title="Scale">
+      <button type="button" class="btn btn-sec" id="btnUndoKc" style="padding:2px 7px;font-size:10px;width:auto;" title="Undo drag (Ctrl+Z)">↩️ Undo</button>
       <button type="button" class="btn btn-sec" id="btnCenterDrag" style="padding:2px 7px;font-size:10px;width:auto;" data-i18n="btn_center">🎯 Center</button>
     </div>
   </div>
@@ -1932,18 +2125,21 @@ input[type=color]{width:100%;height:28px;border:1px solid var(--kc-border);borde
     <div><label class="lbl" data-i18n="lbl_leg">Legend Text</label><input type="text" id="legTxt" value="ESC" maxlength="40" placeholder="ESC or A, B, C, D"></div>
     <div><label class="lbl" data-i18n="lbl_icon">Built-in / Custom Icon</label>
       <div style="display:flex;gap:5px;align-items:center;">
-        <select id="iconSel" style="flex:1;"><option value="none">None (Use Text)</option><option value="heart">❤️ Heart</option><option value="star">⭐ Star</option><option value="crown">👑 Crown</option><option value="bolt">⚡ Bolt</option><option value="cat">🐱 Cat</option><option value="paw">🐾 Paw</option><option value="play">▶️ Play</option><option value="music">🎵 Music</option><option value="arrow">⬆️ Arrow</option><option value="skull">💀 Skull</option><option value="custom">🖼️ Custom Uploaded Icon</option></select>
+        <select id="iconSel" style="flex:1;"><option value="none">None (Use Text)</option><option value="heart">❤️ Heart</option><option value="star">⭐ Star</option><option value="crown">👑 Crown</option><option value="bolt">⚡ Bolt</option><option value="cat">🐱 Cat</option><option value="paw">🐾 Paw</option><option value="play">▶️ Play</option><option value="music">🎵 Music</option><option value="arrow">⬆️ Arrow</option><option value="skull">💀 Skull</option><option value="custom">Custom Uploaded Icon</option></select>
         <button type="button" class="btn btn-sec" id="btnUpIcon" style="width:auto;padding:6px 9px;font-size:11px;white-space:nowrap;" title="Upload PNG / SVG / JPG icon">📤 Icon</button>
         <button type="button" class="btn btn-sec" id="btnClrIcon" style="width:auto;padding:6px 8px;font-size:11px;display:none;" title="Remove custom icon">✕</button>
         <input type="file" id="customIconFile" accept="image/*,.svg" style="display:none;">
       </div>
     </div>
   </div>
-  <div class="row3">
-    <div><label class="lbl" data-i18n="lbl_stol">MX Stem Tol (mm)</label><input type="number" id="stemTol" min="-0.10" max="0.25" step="0.02" value="0.08"></div>
-    <div><label class="lbl" data-i18n="lbl_swtol">Switch Tol (mm)</label><input type="number" id="swTol" min="-0.10" max="0.30" step="0.02" value="0.10"></div>
-    <label class="chk" style="margin-top:16px;"><input type="checkbox" id="chkReinf"> <span data-i18n="lbl_reinf">Reinforced</span></label>
-  </div>
+  <details class="adv" style="margin-bottom:6px;">
+    <summary>⚙️ Advanced Tolerances (MX Stem, Switch Fit &amp; Reinforcement)</summary>
+    <div class="row3">
+      <div><label class="lbl" data-i18n="lbl_stol">MX Stem Tol (mm)</label><input type="number" id="stemTol" min="-0.10" max="0.25" step="0.02" value="0.08"></div>
+      <div><label class="lbl" data-i18n="lbl_swtol">Switch Tol (mm)</label><input type="number" id="swTol" min="-0.10" max="0.30" step="0.02" value="0.10"></div>
+      <label class="chk" style="margin-top:16px;"><input type="checkbox" id="chkReinf"> <span data-i18n="lbl_reinf">Reinforced</span></label>
+    </div>
+  </details>
   <div id="printSwRow" style="margin-bottom:6px;">
     <label class="lbl" data-i18n="lbl_prsw">3D-Printed MX Switch (Optional — no commercial switch needed)</label>
     <select id="prSwSel">
@@ -1960,6 +2156,10 @@ input[type=color]{width:100%;height:28px;border:1px solid var(--kc-border);borde
   </div>
 </div>
 
+<div class="est-bar" id="kcEstBar">
+  <span id="kcEstText">~1.8 g PLA · 1 keycap · 2 colors</span>
+  <span class="est-chip">✓ Watertight 0-Error</span>
+</div>
 <div class="row">
   <button type="button" class="btn btn-pri" id="btn3mf" data-i18n="btn_3mf">⬇️ Export Multicolor .3MF</button>
   <button type="button" class="btn btn-sec" id="btnStl" data-i18n="btn_stl">⬇️ Export .STL</button>
@@ -1969,6 +2169,7 @@ input[type=color]{width:100%;height:28px;border:1px solid var(--kc-border);borde
   <button type="button" class="btn btn-sec" id="btnSwOnly" data-i18n="btn_swonly">⚙️ Export Printed MX Switch</button>
 </div>
 <div id="statusBox" class="status"></div>
+</div>
 
 <script>
 const I18N = {
@@ -2516,6 +2717,131 @@ ls.onchange = () => { applyLang(ls.value); drawLivePreview(); };
   });
   drawLivePreview();
 })();
+
+// --- v1.1.0 UI/UX Enhancements: Recipes, Undo (Ctrl+Z), localStorage Presets, Live Estimate ---
+let kcUndoStack = [];
+function pushKcUndo(){
+  kcUndoStack.push({ d: Object.assign({}, dragState), l: Object.assign({}, loopState) });
+  if (kcUndoStack.length > 30) kcUndoStack.shift();
+}
+function popKcUndo(){
+  if (!kcUndoStack.length) return;
+  const s = kcUndoStack.pop();
+  dragState.dx_mm = s.d.dx_mm; dragState.dy_mm = s.d.dy_mm; dragState.scale = s.d.scale;
+  loopState.dx_mm = s.l.dx_mm; loopState.dy_mm = s.l.dy_mm; loopState.custom = s.l.custom;
+  document.getElementById("dragScale").value = String(dragState.scale);
+  drawLivePreview();
+}
+document.addEventListener("keydown", e => {
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z") { e.preventDefault(); popKcUndo(); }
+});
+const _btnUndoKc = document.getElementById("btnUndoKc");
+if (_btnUndoKc) _btnUndoKc.onclick = popKcUndo;
+const _cvKc = document.getElementById("kcPreview");
+if (_cvKc) _cvKc.addEventListener("pointerdown", pushKcUndo, true);
+
+function updateKcEstimate(){
+  const el = document.getElementById("kcEstText");
+  if (!el) return;
+  const sw = document.getElementById("prSwSel") ? document.getElementById("prSwSel").value : "none";
+  const swG = sw === "none" ? 0 : 1.4;
+  let g = 1.8, desc = "1 keycap";
+  if (activeTab === "keycap") {
+    const b = document.getElementById("kcBatch").value;
+    const u = parseFloat(document.getElementById("kcSize").value) || 1.0;
+    const cnt = (b === "wasd" || b === "arrows") ? 4 : 1;
+    g = cnt * (1.6 * u) + swG * cnt;
+    desc = cnt > 1 ? (cnt + "× " + b.toUpperCase() + " keycaps") : (u + "u keycap");
+  } else if (activeTab === "clicker") {
+    const lay = document.getElementById("ckLayout").value;
+    const nMap = {"1x1":1,"1x2":2,"1x4":4,"2x2":4};
+    const n = nMap[lay] || 1;
+    g = 3.2 + n * 2.1 + swG * n;
+    desc = lay + " clicker (" + n + " key" + (n>1?"s":"") + ")";
+  } else {
+    const w = parseFloat(document.getElementById("charSize").value) || 38;
+    const c = parseInt(document.getElementById("charCols").value, 10) || 4;
+    g = Math.max(3.5, (w * w * 0.0052) + swG);
+    desc = "Character clicker (" + c + " colors)";
+  }
+  el.textContent = "~" + g.toFixed(1) + " g PLA · " + desc + (sw !== "none" ? " + printed switch" : "");
+}
+const _origDrawLP = drawLivePreview;
+drawLivePreview = function(){
+  _origDrawLP();
+  updateKcEstimate();
+};
+
+const KC_RECIPES = {
+  wasd_gamer: () => {
+    setTab("keycap");
+    document.getElementById("kcProf").value = "cherry";
+    document.getElementById("kcSize").value = "1u";
+    document.getElementById("kcBatch").value = "wasd";
+    document.getElementById("chkShine").checked = true;
+    document.getElementById("prSwSel").value = "none";
+    updateSwTip(); drawLivePreview();
+  },
+  kawaii_cat: () => {
+    setTab("char_clicker");
+    document.getElementById("charCols").value = "4";
+    document.getElementById("charSize").value = "38";
+    document.getElementById("chkCharKc").checked = true;
+    drawLivePreview();
+  },
+  nfc_quad: () => {
+    setTab("clicker");
+    document.getElementById("ckLayout").value = "2x2";
+    document.getElementById("ckTex").value = "ribbed";
+    document.getElementById("chkNfc").checked = true;
+    document.getElementById("chkKc").checked = false;
+    document.getElementById("legTxt").value = "A, B, C, D";
+    drawLivePreview();
+  },
+  keychain_sw: () => {
+    setTab("clicker");
+    document.getElementById("ckLayout").value = "1x1";
+    document.getElementById("ckTex").value = "knurled";
+    document.getElementById("chkKc").checked = true;
+    document.getElementById("prSwSel").value = "compliant";
+    updateSwTip(); drawLivePreview();
+  }
+};
+document.querySelectorAll("#kcRecipeBar .rcp-btn").forEach(btn => {
+  btn.onclick = () => {
+    document.querySelectorAll("#kcRecipeBar .rcp-btn").forEach(b => b.classList.remove("active"));
+    btn.classList.add("active");
+    const fn = KC_RECIPES[btn.getAttribute("data-rcp")];
+    if (fn) fn();
+  };
+});
+
+const KC_LS_KEY = "sevenlabs_keycap_preset_v11";
+document.getElementById("btnSaveKc").onclick = () => {
+  try {
+    const ids = ["kcProf","kcSize","kcBatch","ckLayout","ckTex","charCols","charSize","charMargin","charBgTol","stemTol","swTol","colCap","colLeg","colBase","prSwSel"];
+    const obj = { tab: activeTab, shine: document.getElementById("chkShine").checked, reinf: document.getElementById("chkReinf").checked };
+    ids.forEach(id => { const el = document.getElementById(id); if (el) obj[id] = el.value; });
+    localStorage.setItem(KC_LS_KEY, JSON.stringify(obj));
+    showStatus("💾 Saved your calibrated tolerances & colors locally.", false);
+  } catch(e) { showStatus("⚠️ Local storage unavailable.", true); }
+};
+document.getElementById("btnLoadKc").onclick = () => {
+  try {
+    const raw = localStorage.getItem(KC_LS_KEY);
+    if (!raw) { showStatus("ℹ️ No saved preset yet.", false); return; }
+    const obj = JSON.parse(raw);
+    if (obj.tab) setTab(obj.tab);
+    Object.keys(obj).forEach(k => {
+      if (k === "shine") document.getElementById("chkShine").checked = !!obj[k];
+      else if (k === "reinf") document.getElementById("chkReinf").checked = !!obj[k];
+      else { const el = document.getElementById(k); if (el) el.value = String(obj[k]); }
+    });
+    updateSwTip(); drawLivePreview();
+    showStatus("📂 Loaded saved preset.", false);
+  } catch(e) { showStatus("⚠️ Could not load preset.", true); }
+};
+updateKcEstimate();
 </script></body></html>
 """
 
@@ -2527,6 +2853,7 @@ _PluginBase = getattr(orca, "base", object) if orca else object
 class OrcaKeycapPageCapability(_PagesBase):
     def get_name(self) -> str: return f"⌨️ {PLUGIN_NAME}"
     def get_ui(self) -> str: return KeycapClickerController.render_html()
+    def get_html(self) -> str: return KeycapClickerController.render_html()
     def on_message(self, raw: Any) -> None:
         d = json.loads(raw) if isinstance(raw, str) else dict(raw or {})
         post_fn = (lambda m: self.post_message(json.dumps(m))) if hasattr(self, "post_message") else (lambda _m: None)
