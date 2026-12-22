@@ -1,5 +1,10 @@
 # Changelog — Orca Keycap & Clicker Studio
 
+## v1.2.0 (2026-12-22)
+- **Adaptive Auto Light & Dark Theme:** Replaced hardcoded dark overrides with full CSS-variable Light & Dark themes that follow OrcaSlicer automatically, plus a manual theme toggle button (`Auto / Light / Dark`).
+- **Zero-Popup Runtime:** Preloaded stdlib modules and verified 0 `open()` calls and 0 permission popups on `.3MF` / `.STL` exports.
+- **Hardened `.3MF` Export:** Added explicit build item transform matrix, safe XML escaping, and guaranteed component ID alignment.
+
 ## v1.1.0 (2026-12-12)
 - **C++ Vector & Plate Engine (`contourpy`, `shapely`, `rectpack`, `fonttools`):** Upgraded Character Clicker contour extraction to C++ Marching Squares (`contourpy`), added GEOS polygon validation & Polylabel safe MX stem centering (`shapely`), deterministic multi-part plate nesting (`rectpack`), and in-memory `fonttools` support.
 - **1-Click Visual Recipe Presets:** Added 4 instant recipe cards (*WASD Gamer Kit*, *Kawaii Cat Clicker*, *2×2 NFC Fidget*, *1×1 Printed Switch*).

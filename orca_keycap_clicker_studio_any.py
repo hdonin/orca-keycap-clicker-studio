@@ -5,10 +5,10 @@
 # name = "Orca Keycap & Clicker Studio"
 # description = "100% offline Keycap & MX Fidget Clicker studio powered by manifold3d, contourpy, shapely, rectpack & fonttools: 1-click recipes, Cherry/OEM/DSA/XDA keycaps, textured MX clickers, smooth Character Clickers, 3D-printed MX switches & Fit Tester."
 # author = "sevenlabs3d"
-# version = "1.1.0"
+# version = "1.2.0"
 # ///
 """
-Orca Keycap & Clicker Studio — v1.1.0 (by sevenlabs3d)
+Orca Keycap & Clicker Studio — v1.2.0 (by sevenlabs3d)
 
 100% Offline Parametric Mechanical Keycap & MX Switch Fidget Clicker Studio
 for OrcaSlicer 2.5+. Pure Python + NumPy, 0 open edges, strictly Low risk.
@@ -23,6 +23,9 @@ import math
 import os
 import struct
 import time
+import copy  # noqa: F401 (preload for audit-hook-free runtime)
+import encodings.cp437  # noqa: F401 (preload for audit-hook-free ZIP/3MF)
+import xml.etree.ElementTree  # noqa: F401 (preload for audit-hook-free XML)
 import zipfile
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -67,7 +70,7 @@ except ImportError:
     _TTFont = None  # type: ignore
     _RecordingPen = None  # type: ignore
 
-PLUGIN_VERSION = "1.1.0"
+PLUGIN_VERSION = "1.2.0"
 PLUGIN_NAME = "Orca Keycap & Clicker Studio"
 PLUGIN_AUTHOR = "sevenlabs3d"
 
@@ -571,6 +574,49 @@ class SmoothVectorizer:
     """Converts binary masks into silky-smooth closed 2D vector polygons (C++ contourpy + shapely)."""
 
     @staticmethod
+    def _pt_in_poly(pt: Pt2, poly: Sequence[Pt2]) -> bool:
+        x, y = pt
+        inside = False
+        n = len(poly)
+        j = n - 1
+        for i in range(n):
+            xi, yi = poly[i]
+            xj, yj = poly[j]
+            if ((yi > y) != (yj > y)) and (x < (xj - xi) * (y - yi) / (yj - yi + 1e-12) + xi):
+                inside = not inside
+            j = i
+        return inside
+
+    @staticmethod
+    def _orient_nesting_parity(loops: List[List[Pt2]]) -> List[List[Pt2]]:
+        """Orient outer contours CCW (+area) and holes CW (-area) via exact polygon nesting parity."""
+        if not loops:
+            return []
+        meta = []
+        for poly in loops:
+            area = SmoothVectorizer._signed_area(poly)
+            if len(poly) >= 3 and abs(area) > 1e-9:
+                xs = [p[0] for p in poly]
+                ys = [p[1] for p in poly]
+                meta.append([abs(area), (min(xs), min(ys), max(xs), max(ys)), poly])
+        meta.sort(key=lambda item: item[0], reverse=True)
+        oriented: List[List[Pt2]] = []
+        for idx, (_, _, poly) in enumerate(meta):
+            test_pt = poly[0]
+            depth = 0
+            for j in range(idx):
+                bx0, by0, bx1, by1 = meta[j][1]
+                if bx0 <= test_pt[0] <= bx1 and by0 <= test_pt[1] <= by1:
+                    if SmoothVectorizer._pt_in_poly(test_pt, meta[j][2]):
+                        depth += 1
+            want_ccw = (depth % 2 == 0)
+            a = SmoothVectorizer._signed_area(poly)
+            if (want_ccw and a < 0.0) or ((not want_ccw) and a > 0.0):
+                poly = list(reversed(poly))
+            oriented.append(poly)
+        return oriented
+
+    @staticmethod
     def _extract_contourpy(m: Any, px_mm: float) -> List[List[Pt2]]:
         h, w = m.shape
         g = np.pad(m.astype(np.float32), 1, mode="constant", constant_values=0.0)
@@ -586,20 +632,8 @@ class SmoothVectorizer:
             if len(pts) < 3:
                 continue
             poly = [((float(x) - 0.5) * s, (h_f - (float(y) - 0.5)) * s) for x, y in pts]
-            x0, y0 = poly[0]
-            x1, y1 = poly[1]
-            dx, dy = x1 - x0, y1 - y0
-            dlen = math.hypot(dx, dy)
-            if dlen > 1e-6:
-                nx_in, ny_in = -dy / dlen, dx / dlen
-                mx = 0.5 * (x0 + x1) + nx_in * (0.25 * s)
-                my = 0.5 * (y0 + y1) + ny_in * (0.25 * s)
-                col = int(math.floor(mx / s))
-                row = int(math.floor(h_f - my / s))
-                if not (0 <= row < h and 0 <= col < w and bool(m[row, col])):
-                    poly.reverse()
             loops.append(poly)
-        return loops
+        return SmoothVectorizer._orient_nesting_parity(loops)
 
     @staticmethod
     def find_safe_stem_center(mask_bool: Any, px_mm: float) -> Optional[Tuple[float, float, float]]:
@@ -800,6 +834,19 @@ class SmoothVectorizer:
         return [[(x + ox, y + oy) for x, y in p] for p in polys]
 
     @staticmethod
+    def make_cs(polys: List[List[Pt2]]) -> Any:
+        """Build a manifold3d CrossSection safely using EvenOdd fill rule with CCW fallback."""
+        if not polys:
+            return m3d.CrossSection()
+        fr_eo = getattr(getattr(m3d, "FillRule", None), "EvenOdd", None)
+        cs = m3d.CrossSection(polys, fr_eo) if fr_eo is not None else m3d.CrossSection(polys)
+        if not cs.is_empty():
+            return cs
+        # Fallback: force all loops CCW and retry Positive fill rule
+        ccw_polys = [list(reversed(p)) if SmoothVectorizer._signed_area(p) < 0.0 else p for p in polys]
+        return m3d.CrossSection(ccw_polys)
+
+    @staticmethod
     def cs_offset(cs: Any, delta_mm: float) -> Any:
         if cs is None or abs(delta_mm) < 1e-4:
             return cs
@@ -850,6 +897,24 @@ def quantize_character_smooth(rgba: Any, n_colors: int = 4, bg_tolerance: float 
         fg = alpha_fg & (~visited)
         if not np.any(fg):
             fg = alpha_fg
+
+    # Fill any internal holes inside the character silhouette (e.g. bright/transparent eye sclera)
+    # so only exterior background connected to the image border stays excluded.
+    ext_bg = np.zeros((h, w), dtype=bool)
+    qb: collections.deque = collections.deque()
+    for c in range(w):
+        if not fg[0, c]: ext_bg[0, c] = True; qb.append((0, c))
+        if not fg[h - 1, c] and not ext_bg[h - 1, c]: ext_bg[h - 1, c] = True; qb.append((h - 1, c))
+    for r in range(1, h - 1):
+        if not fg[r, 0] and not ext_bg[r, 0]: ext_bg[r, 0] = True; qb.append((r, 0))
+        if not fg[r, w - 1] and not ext_bg[r, w - 1]: ext_bg[r, w - 1] = True; qb.append((r, w - 1))
+    while qb:
+        r, c = qb.popleft()
+        for nr, nc in ((r - 1, c), (r + 1, c), (r, c - 1), (r, c + 1)):
+            if 0 <= nr < h and 0 <= nc < w and (not fg[nr, nc]) and (not ext_bg[nr, nc]):
+                ext_bg[nr, nc] = True
+                qb.append((nr, nc))
+    fg = ~ext_bg
 
     ys, xs = np.nonzero(fg)
     if len(ys) == 0:
@@ -1308,7 +1373,7 @@ class KeycapClickerEngine:
                 polys_c = SmoothVectorizer.extract_polygons(cm, px, smooth_iters=2, simplify_mm=0.06)
                 if not polys_c:
                     continue
-                cs_c = m3d.CrossSection(SmoothVectorizer.shift_polys(polys_c, ox, oy))
+                cs_c = SmoothVectorizer.make_cs(SmoothVectorizer.shift_polys(polys_c, ox, oy))
                 if cs_c.is_empty():
                     continue
                 mf_c = cs_c.extrude(col_h)
@@ -1317,18 +1382,21 @@ class KeycapClickerEngine:
 
             # Smooth cap contour silhouette (auto-bridged if multiple islands) + stem support pad
             polys_fg_m = SmoothVectorizer.extract_polygons(fg_m, px, smooth_iters=2, simplify_mm=0.08)
-            cs_cap = m3d.CrossSection(SmoothVectorizer.shift_polys(polys_fg_m, ox, oy)) if polys_fg_m else m3d.CrossSection([SmoothVectorizer.circle_poly(0.0, 0.0, cap_size_mm * 0.45)])
+            cs_cap = SmoothVectorizer.make_cs(SmoothVectorizer.shift_polys(polys_fg_m, ox, oy)) if polys_fg_m else m3d.CrossSection([SmoothVectorizer.circle_poly(0.0, 0.0, cap_size_mm * 0.45)])
+            if cs_cap.is_empty():
+                cs_cap = m3d.CrossSection([SmoothVectorizer.circle_poly(0.0, 0.0, cap_size_mm * 0.45)])
             cs_cap = SmoothVectorizer.cs_offset(cs_cap, margin)
             if len([p for p in cs_cap.to_polygons() if SmoothVectorizer._signed_area(p) > 0]) > 1:
                 cs_cap = SmoothVectorizer.cs_offset(SmoothVectorizer.cs_offset(cs_cap, 2.2), -2.2)
             cs_cap = cs_cap + m3d.CrossSection([SmoothVectorizer.circle_poly(stem_cx_cap, stem_cy_cap, 3.6, 28)])
 
-            # Cap backing solid minus flush color inlays (zero overlapping triangles for AMS!)
+            # Cap backing solid minus flush color inlays (extend cutter slightly below Z=0 to prevent coplanar skin)
             mf_back = cs_cap.extrude(col_h + base_t)
             if color_mfs:
-                mf_all_col = m3d.Manifold.batch_boolean(color_mfs, m3d.OpType.Add) if hasattr(m3d.Manifold, "batch_boolean") else color_mfs[0]
+                cut_mfs = [m_i.scale((1.0, 1.0, (col_h + 0.06) / col_h)).translate((0.0, 0.0, -0.06)) for m_i in color_mfs]
+                mf_all_col = m3d.Manifold.batch_boolean(cut_mfs, m3d.OpType.Add) if hasattr(m3d.Manifold, "batch_boolean") else cut_mfs[0]
                 if not hasattr(m3d.Manifold, "batch_boolean"):
-                    for m_i in color_mfs[1:]:
+                    for m_i in cut_mfs[1:]:
                         mf_all_col = mf_all_col + m_i
                 mf_back = mf_back - mf_all_col
 
@@ -1352,7 +1420,9 @@ class KeycapClickerEngine:
 
             # Matching Contour Clicker Base (UNMIRRORED so it aligns 1:1 under the flipped cap!)
             polys_fg = SmoothVectorizer.extract_polygons(fg, px, smooth_iters=2, simplify_mm=0.08)
-            cs_base = m3d.CrossSection(SmoothVectorizer.shift_polys(polys_fg, ox, oy)) if polys_fg else m3d.CrossSection([SmoothVectorizer.circle_poly(0.0, 0.0, cap_size_mm * 0.45)])
+            cs_base = SmoothVectorizer.make_cs(SmoothVectorizer.shift_polys(polys_fg, ox, oy)) if polys_fg else m3d.CrossSection([SmoothVectorizer.circle_poly(0.0, 0.0, cap_size_mm * 0.45)])
+            if cs_base.is_empty():
+                cs_base = m3d.CrossSection([SmoothVectorizer.circle_poly(0.0, 0.0, cap_size_mm * 0.45)])
             cs_base = SmoothVectorizer.cs_offset(cs_base, margin)
             if len([p for p in cs_base.to_polygons() if SmoothVectorizer._signed_area(p) > 0]) > 1:
                 cs_base = SmoothVectorizer.cs_offset(SmoothVectorizer.cs_offset(cs_base, 2.2), -2.2)
@@ -1365,43 +1435,62 @@ class KeycapClickerEngine:
             cs_base = cs_base + cs_pad
             mf_base = cs_base.extrude(bh)
 
-            # Optional Keychain Loop fused smoothly at the dragged position (or topmost contour point)!
+            # Optional Keychain Loop: pure smooth circular ring fused 1.7mm deep into the silhouette (zero square tabs!)
             if keychain_loop:
+                base_polys = cs_base.to_polygons()
                 if loop_offset_xy is not None:
                     lx, ly = float(loop_offset_xy[0]), float(loop_offset_xy[1])
-                    # Find closest contour point to bridge a sturdy neck cleanly into the base!
-                    near_pt = (0.0, 0.0)
+                    near_pt = (0.0, cap_h * 0.5)
                     best_d2 = 1e18
-                    for poly in cs_base.to_polygons():
-                        for px_i, py_i in poly:
-                            d2 = (px_i - lx) ** 2 + (py_i - ly) ** 2
+                    for poly in base_polys:
+                        n_p = len(poly)
+                        for idx_p in range(n_p):
+                            ax, ay = float(poly[idx_p][0]), float(poly[idx_p][1])
+                            bx, by = float(poly[(idx_p + 1) % n_p][0]), float(poly[(idx_p + 1) % n_p][1])
+                            abx, aby = bx - ax, by - ay
+                            ab2 = abx * abx + aby * aby
+                            t_seg = max(0.0, min(1.0, ((lx - ax) * abx + (ly - ay) * aby) / ab2)) if ab2 > 1e-12 else 0.0
+                            cx_p, cy_p = ax + t_seg * abx, ay + t_seg * aby
+                            d2 = (cx_p - lx) ** 2 + (cy_p - ly) ** 2
                             if d2 < best_d2:
                                 best_d2 = d2
-                                near_pt = (float(px_i), float(py_i))
-                    # Build capsule neck from near_pt to (lx, ly)
-                    ang = math.atan2(ly - near_pt[1], lx - near_pt[0])
-                    nx_v, ny_v = -math.sin(ang) * 3.8, math.cos(ang) * 3.8
-                    ux_v, uy_v = math.cos(ang) * 1.8, math.sin(ang) * 1.8
-                    neck_poly = [
-                        (near_pt[0] - ux_v + nx_v, near_pt[1] - uy_v + ny_v),
-                        (lx + nx_v, ly + ny_v),
-                        (lx - nx_v, ly - ny_v),
-                        (near_pt[0] - ux_v - nx_v, near_pt[1] - uy_v - ny_v),
-                    ]
-                    cs_loop_neck = m3d.CrossSection([neck_poly])
+                                near_pt = (cx_p, cy_p)
+                    # Determine whether dragged point is inside cs_base so outward normal ALWAYS points OUTSIDE!
+                    inside_base = False
+                    for poly in base_polys:
+                        if SmoothVectorizer._pt_in_poly((lx, ly), [(float(q[0]), float(q[1])) for q in poly]):
+                            inside_base = not inside_base
+                    dist_n = math.sqrt(best_d2)
+                    if dist_n > 1e-5:
+                        ux = (near_pt[0] - lx) / dist_n if inside_base else (lx - near_pt[0]) / dist_n
+                        uy = (near_pt[1] - ly) / dist_n if inside_base else (ly - near_pt[1]) / dist_n
+                    else:
+                        rn = math.hypot(near_pt[0], near_pt[1]) or 1.0
+                        ux, uy = near_pt[0] / rn, near_pt[1] / rn
+                    # Snap ring center strictly to +1.8mm outward from edge -> outer r=3.6mm embeds 1.8mm deep, hole r=1.5mm clears by +0.3mm!
+                    lx = near_pt[0] + ux * 1.8
+                    ly = near_pt[1] + uy * 1.8
                 else:
-                    best_pt = (dx_s, cap_h * 0.5 + margin)
-                    best_y = -1e9
-                    for poly in cs_base.to_polygons():
-                        for px_i, py_i in poly:
-                            if py_i > best_y:
-                                best_y = py_i
-                                best_pt = (float(px_i), float(py_i))
-                    lx, ly = best_pt[0], best_pt[1] + 3.0
-                    cs_loop_neck = m3d.CrossSection([SmoothVectorizer.rounded_rect_poly(lx - 4.0, best_pt[1] - 2.0, lx + 4.0, ly, 1.2, 4)])
-                cs_loop_outer = m3d.CrossSection([SmoothVectorizer.circle_poly(lx, ly, 5.2, 32)])
-                cs_loop_hole = m3d.CrossSection([SmoothVectorizer.circle_poly(lx, ly, 2.4, 28)])
-                mf_loop = (cs_loop_outer + cs_loop_neck).extrude(4.8)
+                    # Exact top surface Y at X=0 via polygon edge-line intersection
+                    top_x0_y = -1e9
+                    any_top_y = -1e9
+                    for poly in base_polys:
+                        n_p = len(poly)
+                        for idx_p in range(n_p):
+                            x0_p, y0_p = float(poly[idx_p][0]), float(poly[idx_p][1])
+                            x1_p, y1_p = float(poly[(idx_p + 1) % n_p][0]), float(poly[(idx_p + 1) % n_p][1])
+                            if y0_p > any_top_y:
+                                any_top_y = y0_p
+                            if (x0_p <= 0.0 <= x1_p) or (x1_p <= 0.0 <= x0_p):
+                                dx_e = x1_p - x0_p
+                                y_hit = (0.5 * (y0_p + y1_p)) if abs(dx_e) < 1e-9 else (y0_p + (0.0 - x0_p) * (y1_p - y0_p) / dx_e)
+                                if y_hit > top_x0_y:
+                                    top_x0_y = y_hit
+                    anchor_y = top_x0_y if top_x0_y > -1e8 else (any_top_y if any_top_y > -1e8 else cap_h * 0.5)
+                    lx, ly = 0.0, anchor_y + 1.8
+                cs_loop_outer = m3d.CrossSection([SmoothVectorizer.circle_poly(lx, ly, 3.6, 36)])
+                cs_loop_hole = m3d.CrossSection([SmoothVectorizer.circle_poly(lx, ly, 1.5, 28)])
+                mf_loop = cs_loop_outer.extrude(4.6)
                 mf_base = (mf_base + mf_loop) - cs_loop_hole.extrude(6.0).translate((0.0, 0.0, -0.5))
 
             # Cut exact 14.0+tol top MX retention plate opening + slightly wider inner clip-snap chamber!
@@ -1600,47 +1689,174 @@ class KeycapClickerEngine:
 
 
     @staticmethod
+    def _normalize_hex(hx: str) -> str:
+        s = str(hx or "#FFFFFF").strip().lstrip("#").upper()
+        if len(s) == 3:
+            s = "".join(ch * 2 for ch in s)
+        if len(s) >= 6 and all(ch in "0123456789ABCDEF" for ch in s[:6]):
+            return "#" + s[:6]
+        return "#FFFFFF"
+
+    @staticmethod
+    def _build_live_project_settings(palette_list: Sequence[str]) -> Optional[str]:
+        """Clone active OrcaSlicer preset bundle and update ONLY filament_colour for the build plate."""
+        if not orca or not hasattr(orca, "host") or not hasattr(orca.host, "preset_bundle"):
+            return None
+        try:
+            bundle = orca.host.preset_bundle()
+            if bundle is None:
+                return None
+            clean_pal = [KeycapClickerEngine._normalize_hex(c) for c in palette_list] or ["#FFFFFF"]
+            n_col = max(1, len(clean_pal))
+            fil_names = list(bundle.current_filament_preset_names() or [])
+            orig_fil_n = len(fil_names)
+            target_n = max(orig_fil_n, n_col)
+            _PER_FIL_PREFIXES = (
+                "filament_", "hot_plate_", "cool_plate_", "eng_plate_", "textured_plate_",
+                "nozzle_temperature", "fan_", "overhang_fan_", "close_fan_", "full_fan_",
+                "slow_down_", "reduce_fan_", "additional_cooling_", "pressure_advance",
+                "enable_pressure_advance", "activate_air_filtration", "during_print_exhaust_",
+                "complete_print_exhaust_", "chamber_temperature", "default_filament_",
+                "compatible_printers", "supertack_plate_",
+            )
+            _PER_FIL_EXACT = ("temperature_vitrification", "required_nozzle_HRC")
+
+            def _is_per_fil(key: str) -> bool:
+                return key.startswith(_PER_FIL_PREFIXES) or key in _PER_FIL_EXACT
+
+            def _pad_str_vec(s: str, cur_n: int, want_n: int) -> str:
+                if want_n <= cur_n or cur_n <= 0:
+                    return s
+                for sep in (";", ","):
+                    parts_s = s.split(sep)
+                    if len(parts_s) == cur_n:
+                        return sep.join(parts_s + [parts_s[-1]] * (want_n - cur_n))
+                return s
+
+            cfg: Dict[str, Any] = {}
+            for k in (bundle.full_config_keys() or []):
+                try:
+                    v = bundle.full_config_value(k)
+                except Exception:
+                    continue
+                if v is None:
+                    continue
+                if isinstance(v, (list, tuple)):
+                    lst = [str(x) for x in v]
+                    if orig_fil_n > 0 and len(lst) == orig_fil_n and _is_per_fil(k):
+                        lst = lst + [lst[-1]] * max(0, target_n - len(lst))
+                    cfg[k] = lst
+                elif isinstance(v, bool):
+                    cfg[k] = "1" if v else "0"
+                else:
+                    sv = str(v)
+                    if target_n > orig_fil_n > 0 and _is_per_fil(k):
+                        sv = _pad_str_vec(sv, orig_fil_n, target_n)
+                    cfg[k] = sv
+
+            existing_cols = cfg.get("filament_colour")
+            if isinstance(existing_cols, list) and len(existing_cols) >= target_n:
+                final_cols = list(existing_cols[:target_n])
+            else:
+                final_cols = [clean_pal[i % n_col] for i in range(target_n)]
+            for idx, hx in enumerate(clean_pal):
+                final_cols[idx] = hx
+            cfg["filament_colour"] = final_cols
+
+            if fil_names:
+                padded_names = list(fil_names) + [fil_names[-1]] * max(0, target_n - len(fil_names))
+                cfg["filament_settings_id"] = padded_names[:target_n]
+            try:
+                prn = bundle.current_printer_preset()
+                if prn and getattr(prn, "name", ""):
+                    cfg["printer_settings_id"] = str(prn.name)
+            except Exception:
+                pass
+            try:
+                proc = bundle.current_process_preset()
+                if proc and getattr(proc, "name", ""):
+                    cfg["print_settings_id"] = str(proc.name)
+            except Exception:
+                pass
+            if "filament_multi_colour" in cfg:
+                cfg["filament_multi_colour"] = ";".join(final_cols)
+
+            return json.dumps(cfg, indent=4, ensure_ascii=False)
+        except Exception:
+            return None
+
+    @staticmethod
     def export_3mf_bytes(parts: Sequence[Dict[str, Any]], palette_hex: Sequence[str], title: str = "Keycap_Clicker") -> bytes:
-        """Export watertight multicolor .3MF (NO Metadata/project_settings.config!)."""
-        c_lines = [f'      <m:color color="{hx.upper().lstrip("#")}FF" />' for hx in palette_hex]
-        # Fix color prefix `#`
-        c_lines = [f'      <m:color color="#{hx.upper().lstrip("#")}FF" />' for hx in palette_hex]
-        obj_blocks, meta_parts = [], []
-        for oid, p in enumerate(parts, start=2):
+        """Export watertight multicolor .3MF with live OrcaSlicer filament hex colors."""
+        def _xesc(s: str) -> str:
+            return str(s).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;")
+        safe_title = _xesc(title)
+        clean_pal = [KeycapClickerEngine._normalize_hex(hx) for hx in palette_hex] or ["#FFFFFF"]
+        c_lines = [f'      <m:color color="{hx}FF" />' for hx in clean_pal]
+        obj_blocks, meta_parts, emitted_oids = [], [], []
+        next_oid = 2
+        for p in parts:
             v, t = p["mb"].to_numpy()
             if len(t) == 0:
                 continue
-            cidx = int(p.get("color_idx", 0))
+            oid = next_oid
+            next_oid += 1
+            emitted_oids.append(oid)
+            pname = _xesc(p["name"])
+            cidx = max(0, min(len(clean_pal) - 1, int(p.get("color_idx", 0))))
             v_l = [f'          <vertex x="{x:.4f}" y="{y:.4f}" z="{z:.4f}" />' for x, y, z in v]
             t_l = [f'          <triangle v1="{int(a)}" v2="{int(b)}" v3="{int(c)}" pid="1" p1="{cidx}" />' for a, b, c in t]
             obj_blocks.append(
-                f'    <object id="{oid}" name="{p["name"]}" type="model">\n'
+                f'    <object id="{oid}" name="{pname}" type="model">\n'
                 f'      <mesh><vertices>\n' + "\n".join(v_l) + '\n      </vertices><triangles>\n' + "\n".join(t_l) + '\n      </triangles></mesh>\n'
                 f'    </object>'
             )
             meta_parts.append(
                 f'    <part id="{oid}" subtype="normal_part">\n'
-                f'      <metadata key="name" value="{p["name"]}"/>\n'
+                f'      <metadata key="name" value="{pname}"/>\n'
                 f'      <metadata key="extruder" value="{cidx + 1}"/>\n'
                 f'    </part>'
             )
-        comp_refs = "\n".join(f'        <component objectid="{oid}" />' for oid in range(2, 2 + len(obj_blocks)))
+        # Compute live build-plate center (e.g. 125, 125) when project_settings.config is included so parts land centered, never at (0, 0)!
+        bed_cx, bed_cy = 110.0, 110.0
+        try:
+            if orca and hasattr(orca, "host") and hasattr(orca.host, "preset_bundle"):
+                _b = orca.host.preset_bundle()
+                if _b is not None:
+                    _pa = _b.full_config_value("printable_area")
+                    if isinstance(_pa, (list, tuple)) and _pa:
+                        _xs, _ys = [], []
+                        for _pt in _pa:
+                            _s = str(_pt).strip()
+                            if "x" in _s:
+                                _a, _b2 = _s.split("x", 1)
+                                _xs.append(float(_a)); _ys.append(float(_b2))
+                        if _xs and _ys:
+                            bed_cx = 0.5 * (min(_xs) + max(_xs))
+                            bed_cy = 0.5 * (min(_ys) + max(_ys))
+        except Exception:
+            pass
+        comp_refs = "\n".join(f'        <component objectid="{oid}" />' for oid in emitted_oids)
+        proj_cfg = KeycapClickerEngine._build_live_project_settings(clean_pal)
+        tx, ty = (bed_cx, bed_cy) if proj_cfg else (0.0, 0.0)
         model_xml = (
             '<?xml version="1.0" encoding="UTF-8"?>\n'
             '<model unit="millimeter" xml:lang="en-US" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02" xmlns:m="http://schemas.microsoft.com/3dmanufacturing/material/2015/02">\n'
             '  <resources>\n    <m:colorgroup id="1">\n' + "\n".join(c_lines) + '\n    </m:colorgroup>\n'
-            + "\n".join(obj_blocks) + f'\n    <object id="1000" name="{title}" type="model"><components>\n{comp_refs}\n    </components></object>\n'
-            '  </resources>\n  <build><item objectid="1000" /></build>\n</model>\n'
+            + "\n".join(obj_blocks) + f'\n    <object id="1000" name="{safe_title}" type="model"><components>\n{comp_refs}\n    </components></object>\n'
+            f'  </resources>\n  <build><item objectid="1000" transform="1 0 0 0 1 0 0 0 1 {tx:.2f} {ty:.2f} 0" /></build>\n</model>\n'
         )
         ct_xml = '<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="model" ContentType="application/vnd.ms-package.3dmanufacturing-3dmodel+xml"/><Default Extension="config" ContentType="text/xml"/></Types>'
         rels_xml = '<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Target="/3D/3dmodel.model" Id="rel0" Type="http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel"/></Relationships>'
-        ms_xml = f'<?xml version="1.0" encoding="UTF-8"?><config><object id="1000"><metadata key="name" value="{title}"/>\n' + "\n".join(meta_parts) + '\n</object></config>'
+        ms_xml = f'<?xml version="1.0" encoding="UTF-8"?><config><object id="1000"><metadata key="name" value="{safe_title}"/>\n' + "\n".join(meta_parts) + '\n</object></config>'
         buf = io.BytesIO()
         with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
             zf.writestr("[Content_Types].xml", ct_xml)
             zf.writestr("_rels/.rels", rels_xml)
             zf.writestr("3D/3dmodel.model", model_xml)
             zf.writestr("Metadata/model_settings.config", ms_xml)
+            if proj_cfg:
+                zf.writestr("Metadata/project_settings.config", proj_cfg)
         return buf.getvalue()
 
     @staticmethod
@@ -1992,43 +2208,81 @@ class KeycapClickerController:
 PANEL_HTML = r"""<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8"><title>Orca Keycap & Clicker Studio</title>
 <style>
-:root{color-scheme:dark;--kc-bg:#0b1120;--kc-card:#111a2e;--kc-border:#23314d;--kc-fg:#f1f5f9;--kc-muted:#94a3b8;--accent:#38bdf8;--ok:#10b981;}
+:root{
+  color-scheme:dark;
+  --kc-bg:#0b1120;--kc-card:#111a2e;--kc-surface:#0f172a;--kc-surface-act:#13233b;
+  --kc-border:#23314d;--kc-fg:#f1f5f9;--kc-fg-strong:#f8fafc;--kc-muted:#94a3b8;
+  --kc-btn-sec:#1e293b;--kc-badge-bg:#083344;--kc-badge-fg:#22d3ee;--kc-badge-bd:#0e7490;
+  --kc-chip-bg:#052e16;--kc-chip-fg:#86efac;--kc-chip-bd:#166534;
+  --kc-ok-bg:#052e16;--kc-ok-bd:#15803d;--kc-ok-fg:#bbf7d0;
+  --kc-err-bg:#450a0a;--kc-err-bd:#b91c1c;--kc-err-fg:#fecaca;
+  --accent:#38bdf8;--ok:#10b981;
+}
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme="dark"]) {
+    color-scheme:light;
+    --kc-bg:#f6f8fa;--kc-card:#ffffff;--kc-surface:#f0f3f7;--kc-surface-act:#e6f4ff;
+    --kc-border:#d0d7de;--kc-fg:#1f2328;--kc-fg-strong:#0f172a;--kc-muted:#57606a;
+    --kc-btn-sec:#eef2f6;--kc-badge-bg:#ddf4ff;--kc-badge-fg:#0969da;--kc-badge-bd:#54aeff;
+    --kc-chip-bg:#dafbe1;--kc-chip-fg:#116329;--kc-chip-bd:#4ac26b;
+    --kc-ok-bg:#dafbe1;--kc-ok-bd:#4ac26b;--kc-ok-fg:#116329;
+    --kc-err-bg:#ffebe9;--kc-err-bd:#ff8182;--kc-err-fg:#cf222e;
+    --accent:#0284c7;--ok:#10b981;
+  }
+}
+:root[data-theme="light"] {
+  color-scheme:light;
+  --kc-bg:#f6f8fa;--kc-card:#ffffff;--kc-surface:#f0f3f7;--kc-surface-act:#e6f4ff;
+  --kc-border:#d0d7de;--kc-fg:#1f2328;--kc-fg-strong:#0f172a;--kc-muted:#57606a;
+  --kc-btn-sec:#eef2f6;--kc-badge-bg:#ddf4ff;--kc-badge-fg:#0969da;--kc-badge-bd:#54aeff;
+  --kc-chip-bg:#dafbe1;--kc-chip-fg:#116329;--kc-chip-bd:#4ac26b;
+  --kc-ok-bg:#dafbe1;--kc-ok-bd:#4ac26b;--kc-ok-fg:#116329;
+  --kc-err-bg:#ffebe9;--kc-err-bd:#ff8182;--kc-err-fg:#cf222e;
+  --accent:#0284c7;--ok:#10b981;
+}
 *{box-sizing:border-box;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;}
-html,body{margin:0;padding:10px;background:#0b1120 !important;color:#f1f5f9 !important;font-size:12px;}
+html,body{margin:0;padding:10px;background:var(--kc-bg);color:var(--kc-fg);font-size:12px;}
 .app-shell{width:100%;max-width:1120px;margin:0 auto;}
 .recipes{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:6px;margin-bottom:8px;}
-.rcp-btn{background:#0f172a !important;color:#e2e8f0 !important;border:1px solid #23314d !important;border-radius:8px;padding:7px 8px;text-align:left;cursor:pointer;}
-.rcp-btn:hover,.rcp-btn.active{border-color:#38bdf8 !important;background:#13233b !important;}
-.rcp-btn b{display:block;font-size:11.5px;color:#f8fafc !important;}
-.rcp-btn span{display:block;font-size:10px;color:#94a3b8 !important;margin-top:1px;}
-details.adv{margin-top:6px;border:1px solid #1e293b;border-radius:7px;padding:6px 8px;background:#0f172a !important;}
-details.adv summary{cursor:pointer;font-size:11px;font-weight:700;color:#38bdf8 !important;user-select:none;}
+.rcp-btn{background:var(--kc-surface);color:var(--kc-fg);border:1px solid var(--kc-border);border-radius:8px;padding:7px 8px;text-align:left;cursor:pointer;}
+.rcp-btn:hover,.rcp-btn.active{border-color:var(--accent);background:var(--kc-surface-act);}
+.rcp-btn b{display:block;font-size:11.5px;color:var(--kc-fg-strong);}
+.rcp-btn span{display:block;font-size:10px;color:var(--kc-muted);margin-top:1px;}
+details.adv{margin-top:6px;border:1px solid var(--kc-border);border-radius:7px;padding:6px 8px;background:var(--kc-surface);}
+details.adv summary{cursor:pointer;font-size:11px;font-weight:700;color:var(--accent);user-select:none;}
 details.adv[open] summary{margin-bottom:7px;}
-.est-bar{display:flex;flex-wrap:wrap;gap:6px;align-items:center;justify-content:space-between;background:#0f172a !important;border:1px solid #23314d;border-radius:8px;padding:6px 9px;margin-bottom:7px;font-size:11px;color:#cbd5e1 !important;}
-.est-chip{background:#052e16;color:#86efac !important;border:1px solid #166534;border-radius:6px;padding:2px 7px;font-weight:700;}
-.hdr{display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;}
-.hdr h1{margin:0;font-size:14px;font-weight:800;}
-.badge{font-size:10px;padding:2px 6px;border-radius:99px;background:#083344;color:#22d3ee;border:1px solid #0e7490;font-weight:700;}
+.est-bar{display:flex;flex-wrap:wrap;gap:6px;align-items:center;justify-content:space-between;background:var(--kc-surface);border:1px solid var(--kc-border);border-radius:8px;padding:6px 9px;margin-bottom:7px;font-size:11px;color:var(--kc-fg);}
+.est-chip{background:var(--kc-chip-bg);color:var(--kc-chip-fg);border:1px solid var(--kc-chip-bd);border-radius:6px;padding:2px 7px;font-weight:700;}
+.hdr{display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;color:var(--kc-fg);}
+.hdr h1{margin:0;font-size:14px;font-weight:800;color:var(--kc-fg-strong);}
+.badge{font-size:10px;padding:2px 6px;border-radius:99px;background:var(--kc-badge-bg);color:var(--kc-badge-fg);border:1px solid var(--kc-badge-bd);font-weight:700;}
 .tabs{display:grid;grid-template-columns:1fr 1fr 1fr;gap:5px;margin-bottom:8px;}
-.tab{background:#111a2e;color:#cbd5e1;border:1px solid var(--kc-border);border-radius:7px;padding:6px 4px;font-size:11px;font-weight:700;cursor:pointer;}
-.tab.active{background:linear-gradient(135deg,#0284c7,#06b6d4);color:#041c2c;border-color:#22d3ee;}
-.card{background:var(--kc-card);border:1px solid var(--kc-border);border-radius:9px;padding:9px;margin-bottom:8px;}
+.tab{background:var(--kc-card);color:var(--kc-fg);border:1px solid var(--kc-border);border-radius:7px;padding:6px 4px;font-size:11px;font-weight:700;cursor:pointer;}
+.tab.active{background:linear-gradient(135deg,#0284c7,#06b6d4);color:#ffffff;border-color:#0284c7;}
+.card{background:var(--kc-card);border:1px solid var(--kc-border);border-radius:9px;padding:9px;margin-bottom:8px;color:var(--kc-fg);}
 .row{display:grid;grid-template-columns:1fr 1fr;gap:7px;margin-bottom:6px;}
 .row3{display:grid;grid-template-columns:1fr 1fr 1fr;gap:6px;margin-bottom:6px;}
 label.lbl{display:block;font-size:10.5px;color:var(--kc-muted);margin-bottom:3px;font-weight:600;}
-select,input[type=number],input[type=text]{background:#0f172a !important;color:#f1f5f9 !important;border:1px solid #23314d !important;border-radius:6px;padding:5px 7px;font-size:11.5px;width:100%;}
-select option{background:#0f172a;color:#f1f5f9;}
-.chk,.drop,.hdr,.hdr h1{color:#f1f5f9 !important;}
-input[type=color]{width:100%;height:28px;border:1px solid var(--kc-border);border-radius:6px;background:#0f172a;cursor:pointer;}
-.chk{display:flex;align-items:center;gap:6px;font-size:11px;cursor:pointer;margin-top:4px;}
+select,input[type=number],input[type=text]{background:var(--kc-surface);color:var(--kc-fg);border:1px solid var(--kc-border);border-radius:6px;padding:5px 7px;font-size:11.5px;width:100%;}
+select option{background:var(--kc-card);color:var(--kc-fg);}
+input[type=color]{width:100%;height:28px;border:1px solid var(--kc-border);border-radius:6px;background:var(--kc-surface);cursor:pointer;}
+.chk{display:flex;align-items:center;gap:6px;font-size:11px;cursor:pointer;margin-top:4px;color:var(--kc-fg);}
 .btn{border:0;border-radius:7px;padding:8px 10px;font-weight:700;font-size:12px;cursor:pointer;width:100%;}
 .btn-pri{background:linear-gradient(135deg,#06b6d4,#0ea5e9);color:#041c2c;}
-.btn-sec{background:#1e293b;color:var(--kc-fg);border:1px solid var(--kc-border);}
-.drop{border:1.5px dashed #38bdf8;border-radius:8px;padding:9px;text-align:center;cursor:pointer;background:#0f172a;margin-bottom:6px;}
+.btn-sec{background:var(--kc-btn-sec);color:var(--kc-fg);border:1px solid var(--kc-border);}
+.drop{border:1.5px dashed var(--accent);border-radius:8px;padding:9px;text-align:center;cursor:pointer;background:var(--kc-surface);color:var(--kc-fg);margin-bottom:6px;}
 .hidden{display:none;}
 .status{padding:7px 9px;border-radius:7px;font-size:11px;margin-top:7px;display:none;}
-.status.ok{display:block;background:#052e16;border:1px solid #15803d;color:#bbf7d0;}
-.status.err{display:block;background:#450a0a;border:1px solid #b91c1c;color:#fecaca;}
+.status.ok{display:block;background:var(--kc-ok-bg);border:1px solid var(--kc-ok-bd);color:var(--kc-ok-fg);}
+.status.err{display:block;background:var(--kc-err-bg);border:1px solid var(--kc-err-bd);color:var(--kc-err-fg);}
+html[data-theme="dark"],html[data-theme="dark"] body{background:#0b1120 !important;background-color:#0b1120 !important;color:#f1f5f9 !important;}
+html[data-theme="dark"] .hdr,html[data-theme="dark"] .hdr h1{color:#f8fafc !important;}
+html[data-theme="dark"] select,html[data-theme="dark"] input[type=number],html[data-theme="dark"] input[type=text]{background:#0f172a !important;background-color:#0f172a !important;color:#f1f5f9 !important;border-color:#23314d !important;color-scheme:dark;}
+html[data-theme="dark"] select option{background:#111a2e !important;color:#f1f5f9 !important;}
+html[data-theme="light"],html[data-theme="light"] body{background:#f6f8fa !important;background-color:#f6f8fa !important;color:#1f2328 !important;}
+html[data-theme="light"] .hdr,html[data-theme="light"] .hdr h1{color:#0f172a !important;}
+html[data-theme="light"] select,html[data-theme="light"] input[type=number],html[data-theme="light"] input[type=text]{background:#f0f3f7 !important;background-color:#f0f3f7 !important;color:#1f2328 !important;border-color:#d0d7de !important;color-scheme:light;}
+html[data-theme="light"] select option{background:#ffffff !important;color:#1f2328 !important;}
 </style></head><body>
 <div class="app-shell">
 <div class="hdr">
@@ -2036,6 +2290,7 @@ input[type=color]{width:100%;height:28px;border:1px solid var(--kc-border);borde
   <div style="display:flex;gap:5px;align-items:center;">
     <button type="button" class="btn btn-sec" id="btnSaveKc" style="width:auto;padding:4px 8px;font-size:10.5px;">💾 Save</button>
     <button type="button" class="btn btn-sec" id="btnLoadKc" style="width:auto;padding:4px 8px;font-size:10.5px;">📂 Load</button>
+    <button type="button" class="btn btn-sec" id="btnThemeKc" title="Theme: Auto / Light / Dark" style="width:auto;padding:4px 8px;font-size:10.5px;">🌓</button>
     <select id="langSel" style="width:auto;padding:3px 6px;font-size:11px;">
       <option value="en">EN</option><option value="pt">PT</option><option value="es">ES</option>
       <option value="de">DE</option><option value="fr">FR</option><option value="zh">中文</option><option value="ja">日本語</option>
@@ -2125,7 +2380,7 @@ input[type=color]{width:100%;height:28px;border:1px solid var(--kc-border);borde
     <div><label class="lbl" data-i18n="lbl_leg">Legend Text</label><input type="text" id="legTxt" value="ESC" maxlength="40" placeholder="ESC or A, B, C, D"></div>
     <div><label class="lbl" data-i18n="lbl_icon">Built-in / Custom Icon</label>
       <div style="display:flex;gap:5px;align-items:center;">
-        <select id="iconSel" style="flex:1;"><option value="none">None (Use Text)</option><option value="heart">❤️ Heart</option><option value="star">⭐ Star</option><option value="crown">👑 Crown</option><option value="bolt">⚡ Bolt</option><option value="cat">🐱 Cat</option><option value="paw">🐾 Paw</option><option value="play">▶️ Play</option><option value="music">🎵 Music</option><option value="arrow">⬆️ Arrow</option><option value="skull">💀 Skull</option><option value="custom">Custom Uploaded Icon</option></select>
+        <select id="iconSel" style="flex:1;"><option value="none">None (Use Text)</option><option value="heart">Heart</option><option value="star">⭐ Star</option><option value="crown">Crown</option><option value="bolt">Bolt</option><option value="cat">Cat</option><option value="paw">Paw</option><option value="play">▶Play</option><option value="music">Music</option><option value="arrow">⬆Arrow</option><option value="skull">Skull</option><option value="custom">Custom Uploaded Icon</option></select>
         <button type="button" class="btn btn-sec" id="btnUpIcon" style="width:auto;padding:6px 9px;font-size:11px;white-space:nowrap;" title="Upload PNG / SVG / JPG icon">📤 Icon</button>
         <button type="button" class="btn btn-sec" id="btnClrIcon" style="width:auto;padding:6px 8px;font-size:11px;display:none;" title="Remove custom icon">✕</button>
         <input type="file" id="customIconFile" accept="image/*,.svg" style="display:none;">
@@ -2342,15 +2597,17 @@ function drawLivePreview(){
       ctx.drawImage(capCv, cxL - dw * 0.5, cy - dh * 0.5, dw, dh);
       ctx.restore();
       // Right: Matching Silhouette Clicker Base + Draggable Keychain Loop (Torus)!
-      const loopPxX = loopState.custom ? (cxR + loopState.dx_mm * 2.4) : cxR;
-      const loopPxY = loopState.custom ? (cy - loopState.dy_mm * 2.4) : (cy - dh * 0.5 - 5);
-      window.__charLoopHit = {x: loopPxX, y: loopPxY, cxR: cxR, cy: cy, cxL: cxL};
+      const capMm = Math.max(20, parseFloat((document.getElementById("charSize") || {}).value || "38") || 38);
+      const pxPerMm = Math.max(dw, dh) / capMm;
+      const loopPxX = loopState.custom ? (cxR + loopState.dx_mm * pxPerMm) : cxR;
+      const loopPxY = loopState.custom ? (cy - loopState.dy_mm * pxPerMm) : (cy - dh * 0.5 - 2);
+      window.__charLoopHit = {x: loopPxX, y: loopPxY, cxR: cxR, cy: cy, cxL: cxL, pxPerMm: pxPerMm};
       if (hasKc) {
         ctx.save();
-        ctx.beginPath(); ctx.arc(loopPxX, loopPxY, 9.5, 0, Math.PI * 2);
-        ctx.fillStyle = cBase; ctx.fill(); ctx.strokeStyle = "#38bdf8"; ctx.lineWidth = 2.0; ctx.stroke();
-        ctx.beginPath(); ctx.arc(loopPxX, loopPxY, 4.2, 0, Math.PI * 2);
-        ctx.fillStyle = "#0b1120"; ctx.fill(); ctx.strokeStyle = "#38bdf8"; ctx.lineWidth = 1.5; ctx.stroke();
+        ctx.beginPath(); ctx.arc(loopPxX, loopPxY, 7.5, 0, Math.PI * 2);
+        ctx.fillStyle = cBase; ctx.fill(); ctx.strokeStyle = "#38bdf8"; ctx.lineWidth = 1.8; ctx.stroke();
+        ctx.beginPath(); ctx.arc(loopPxX, loopPxY, 3.2, 0, Math.PI * 2);
+        ctx.fillStyle = "#0b1120"; ctx.fill(); ctx.strokeStyle = "#38bdf8"; ctx.lineWidth = 1.4; ctx.stroke();
         ctx.restore();
       }
       ctx.save();
@@ -2616,6 +2873,24 @@ window.__orca_on_message = onHostMessage;
 const ls = document.getElementById("langSel");
 ls.value = "__INIT_LANG__"; applyLang(ls.value);
 ls.onchange = () => { applyLang(ls.value); drawLivePreview(); };
+(function initTheme(){
+  const btn = document.getElementById("btnThemeKc");
+  if (!btn) return;
+  const modes = ["auto", "light", "dark"];
+  const icons = {auto: "🌓", light: "☀️", dark: "🌙"};
+  let cur = "auto";
+  try { const s = localStorage.getItem("orca_kc_theme"); if (modes.includes(s)) cur = s; } catch(_){}
+  function apply(m){
+    cur = m;
+    if (m === "auto") document.documentElement.removeAttribute("data-theme");
+    else document.documentElement.setAttribute("data-theme", m);
+    btn.textContent = icons[m] || "🌓";
+    btn.title = "Theme: " + m.toUpperCase();
+    try { localStorage.setItem("orca_kc_theme", m); } catch(_){}
+  }
+  apply(cur);
+  btn.onclick = () => apply(modes[(modes.indexOf(cur) + 1) % modes.length]);
+})();
 (function initKcDrag(){
   const bci = document.getElementById("btnClrIcon");
   if (bci) bci.onclick = () => {
@@ -2650,8 +2925,9 @@ ls.onchange = () => { applyLang(ls.value); drawLivePreview(); };
         const hit = window.__charLoopHit;
         if (dragState.mode === "loop") {
           const limL = 32.0;
-          loopState.dx_mm = Math.max(-limL, Math.min(limL, (pt.x - hit.cxR) / 2.4));
-          loopState.dy_mm = Math.max(-limL, Math.min(limL, (hit.cy - pt.y) / 2.4));
+          const ppm = hit.pxPerMm || 2.4;
+          loopState.dx_mm = Math.max(-limL, Math.min(limL, (pt.x - hit.cxR) / ppm));
+          loopState.dy_mm = Math.max(-limL, Math.min(limL, (hit.cy - pt.y) / ppm));
           loopState.custom = true;
           drawLivePreview();
           return;
@@ -2718,7 +2994,7 @@ ls.onchange = () => { applyLang(ls.value); drawLivePreview(); };
   drawLivePreview();
 })();
 
-// --- v1.1.0 UI/UX Enhancements: Recipes, Undo (Ctrl+Z), localStorage Presets, Live Estimate ---
+// --- v1.2.0 UI/UX Enhancements: Recipes, Undo (Ctrl+Z), localStorage Presets, Live Estimate ---
 let kcUndoStack = [];
 function pushKcUndo(){
   kcUndoStack.push({ d: Object.assign({}, dragState), l: Object.assign({}, loopState) });
