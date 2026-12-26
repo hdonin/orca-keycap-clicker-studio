@@ -1,8 +1,8 @@
-# Orca Keycap & Clicker Studio — v1.2.0
+# Orca Keycap & Clicker Studio — v1.2.1
 
-100% offline **Mechanical Keycap & MX Fidget Clicker Studio** directly inside OrcaSlicer 2.5+. Powered by **`manifold3d` + `contourpy` + `shapely` + `rectpack` + `fonttools`**, strictly **Low risk** (`0 open edges` guaranteed).
+100% offline **Mechanical Keycap & MX Fidget Clicker Studio** directly inside OrcaSlicer 2.5+. Powered by **`manifold3d` + `contourpy` + `shapely` + `built-in MaxRects-BSSF` + `fonttools`**, strictly **Low risk** (`0 open edges` guaranteed).
 
-## What's New in v1.2.0
+## What's New in v1.2.1
 - **Adaptive Auto Light & Dark Theme:** Crisp high-contrast Light and Dark themes that follow OrcaSlicer automatically, plus a manual theme toggle in the header.
 - **Zero-Popup Direct Exports:** Clean in-memory `.3MF` and `.STL` downloads with zero temporary disk writes or OS permission dialogs.
 - **Hardened Multicolor `.3MF` Export:** Explicit build transforms, safe XML escaping, and 11/11 watertight automated verification across all profiles, clickers, and printable switches.

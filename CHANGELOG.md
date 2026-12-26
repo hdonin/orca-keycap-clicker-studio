@@ -1,5 +1,12 @@
 # Changelog — Orca Keycap & Clicker Studio
 
+## [1.2.1] - 2026-12-26
+### Fixed & Improved
+- **Optional Custom Export Folder:** Added the **Export Destination** selector (localized across all 7 languages) — defaults to **Instant Download** with zero pop-ups, or saves `.3MF`/`.STL` exports directly into a user-specified folder with automatic fallback.
+- **Printer-Preserving `.3MF` Export:** Removed `Metadata/project_settings.config` from exported `.3MF` files so your active printer, filament, and process settings stay untouched.
+- **Windows 11 / OrcaSlicer 2.5.4 Activation Reliability:** Replaced the legacy `rectpack` sdist-only dependency with a built-in pure-Python **MaxRects-BSSF** 2D plate nesting engine (zero sdist build step during `uv` activation).
+- **Wheel-Only Dependencies:** Pinned `manifold3d<4` and `fonttools>=4.69.1`.
+
 ## v1.2.0 (2026-12-22)
 - **Adaptive Auto Light & Dark Theme:** Replaced hardcoded dark overrides with full CSS-variable Light & Dark themes that follow OrcaSlicer automatically, plus a manual theme toggle button (`Auto / Light / Dark`).
 - **Zero-Popup Runtime:** Preloaded stdlib modules and verified 0 `open()` calls and 0 permission popups on `.3MF` / `.STL` exports.

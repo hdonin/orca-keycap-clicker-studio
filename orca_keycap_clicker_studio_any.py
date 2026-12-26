@@ -1,14 +1,14 @@
 # /// script
 # requires-python = ">=3.12"
-# dependencies = ["numpy", "manifold3d", "contourpy", "shapely", "rectpack", "fonttools"]
+# dependencies = ["numpy", "manifold3d<4", "contourpy", "shapely", "fonttools>=4.69.1"]
 # [tool.orcaslicer.plugin]
 # name = "Orca Keycap & Clicker Studio"
-# description = "100% offline Keycap & MX Fidget Clicker studio powered by manifold3d, contourpy, shapely, rectpack & fonttools: 1-click recipes, Cherry/OEM/DSA/XDA keycaps, textured MX clickers, smooth Character Clickers, 3D-printed MX switches & Fit Tester."
+# description = "100% offline Keycap & MX Fidget Clicker studio powered by manifold3d, contourpy, shapely & fonttools: 1-click recipes, Cherry/OEM/DSA/XDA keycaps, textured MX clickers, smooth Character Clickers, 3D-printed MX switches & Fit Tester."
 # author = "sevenlabs3d"
-# version = "1.2.0"
+# version = "1.2.1"
 # ///
 """
-Orca Keycap & Clicker Studio — v1.2.0 (by sevenlabs3d)
+Orca Keycap & Clicker Studio — v1.2.1 (by sevenlabs3d)
 
 100% Offline Parametric Mechanical Keycap & MX Switch Fidget Clicker Studio
 for OrcaSlicer 2.5+. Pure Python + NumPy, 0 open edges, strictly Low risk.
@@ -58,10 +58,123 @@ except ImportError:
     shp_polylabel = None  # type: ignore
     shp_make_valid = None  # type: ignore
 
-try:
-    from rectpack import newPacker as _rectpack_new  # type: ignore
-except ImportError:
-    _rectpack_new = None  # type: ignore
+
+class _MaxRectsRect:
+    __slots__ = ("x", "y", "width", "height", "rid")
+    def __init__(self, x: float, y: float, width: float, height: float, rid: Any = None) -> None:
+        self.x = x
+        self.y = y
+        self.width = width
+        self.height = height
+        self.rid = rid
+
+
+class _MaxRectsBin:
+    """Pure-Python MaxRects-BSSF 2D bin packer (zero external deps)."""
+    def __init__(self, width: float, height: float, rotation: bool = True) -> None:
+        self.width = float(width)
+        self.height = float(height)
+        self.rotation = bool(rotation)
+        self.free_rects: List[Tuple[float, float, float, float]] = [(0.0, 0.0, self.width, self.height)]
+        self.used_rects: List[_MaxRectsRect] = []
+
+    def _find_pos(self, rw: float, rh: float) -> Optional[Tuple[float, float, float, float, float, float]]:
+        best = None
+        best_short = float("inf")
+        best_long = float("inf")
+        for fx, fy, fw, fh in self.free_rects:
+            if rw <= fw + 1e-6 and rh <= fh + 1e-6:
+                ss = min(abs(fw - rw), abs(fh - rh))
+                ls = max(abs(fw - rw), abs(fh - rh))
+                if ss < best_short or (abs(ss - best_short) <= 1e-6 and ls < best_long):
+                    best_short, best_long = ss, ls
+                    best = (fx, fy, rw, rh, ss, ls)
+            if self.rotation and abs(rw - rh) > 1e-6 and rh <= fw + 1e-6 and rw <= fh + 1e-6:
+                ss = min(abs(fw - rh), abs(fh - rw))
+                ls = max(abs(fw - rh), abs(fh - rw))
+                if ss < best_short or (abs(ss - best_short) <= 1e-6 and ls < best_long):
+                    best_short, best_long = ss, ls
+                    best = (fx, fy, rh, rw, ss, ls)
+        return best
+
+    def insert(self, rw: float, rh: float, rid: Any = None) -> bool:
+        pos = self._find_pos(float(rw), float(rh))
+        if pos is None:
+            return False
+        px, py, pw, ph, _, _ = pos
+        self.used_rects.append(_MaxRectsRect(px, py, pw, ph, rid))
+        new_free: List[Tuple[float, float, float, float]] = []
+        for fx, fy, fw, fh in self.free_rects:
+            if px >= fx + fw - 1e-6 or px + pw <= fx + 1e-6 or py >= fy + fh - 1e-6 or py + ph <= fy + 1e-6:
+                new_free.append((fx, fy, fw, fh))
+                continue
+            if px > fx + 1e-6:
+                new_free.append((fx, fy, px - fx, fh))
+            if px + pw < fx + fw - 1e-6:
+                new_free.append((px + pw, fy, (fx + fw) - (px + pw), fh))
+            if py > fy + 1e-6:
+                new_free.append((fx, fy, fw, py - fy))
+            if py + ph < fy + fh - 1e-6:
+                new_free.append((fx, py + ph, fw, (fy + fh) - (py + ph)))
+        pruned: List[Tuple[float, float, float, float]] = []
+        for i, a in enumerate(new_free):
+            ax, ay, aw, ah = a
+            if aw <= 1e-6 or ah <= 1e-6:
+                continue
+            contained = False
+            for j, b in enumerate(new_free):
+                if i == j:
+                    continue
+                bx, by, bw, bh = b
+                if ax >= bx - 1e-6 and ay >= by - 1e-6 and ax + aw <= bx + bw + 1e-6 and ay + ah <= by + bh + 1e-6:
+                    if not (abs(ax - bx) <= 1e-6 and abs(ay - by) <= 1e-6 and abs(aw - bw) <= 1e-6 and abs(ah - bh) <= 1e-6 and i < j):
+                        contained = True
+                        break
+            if not contained:
+                pruned.append(a)
+        self.free_rects = pruned
+        return True
+
+    def __iter__(self):
+        return iter(self.used_rects)
+
+
+class _MaxRectsPacker:
+    """Built-in pure-Python MaxRects-BSSF 2D plate nesting engine."""
+    def __init__(self, rotation: bool = True) -> None:
+        self._rotation = bool(rotation)
+        self._rects: List[Tuple[float, float, Any]] = []
+        self._bins: List[_MaxRectsBin] = []
+
+    def add_rect(self, width: float, height: float, rid: Any = None) -> None:
+        self._rects.append((float(width), float(height), rid))
+
+    def add_bin(self, width: float, height: float, count: int = 1) -> None:
+        for _ in range(max(1, int(count))):
+            self._bins.append(_MaxRectsBin(float(width), float(height), rotation=self._rotation))
+
+    def pack(self) -> None:
+        ordered = sorted(self._rects, key=lambda r: max(r[0], r[1]) * min(r[0], r[1]), reverse=True)
+        for rw, rh, rid in ordered:
+            for abin in self._bins:
+                if abin.insert(rw, rh, rid):
+                    break
+
+    def rect_list(self) -> List[Tuple[int, float, float, float, float, Any]]:
+        out: List[Tuple[int, float, float, float, float, Any]] = []
+        for b_idx, abin in enumerate(self._bins):
+            for r in abin.used_rects:
+                out.append((b_idx, r.x, r.y, r.width, r.height, r.rid))
+        return out
+
+    def __iter__(self):
+        return iter([b for b in self._bins if b.used_rects])
+
+
+def _builtin_new_packer(rotation: bool = True) -> _MaxRectsPacker:
+    return _MaxRectsPacker(rotation=rotation)
+
+_maxrects_new = _builtin_new_packer
 
 try:
     from fontTools.ttLib import TTFont as _TTFont  # type: ignore
@@ -70,7 +183,7 @@ except ImportError:
     _TTFont = None  # type: ignore
     _RecordingPen = None  # type: ignore
 
-PLUGIN_VERSION = "1.2.0"
+PLUGIN_VERSION = "1.2.1"
 PLUGIN_NAME = "Orca Keycap & Clicker Studio"
 PLUGIN_AUTHOR = "sevenlabs3d"
 
@@ -1144,13 +1257,13 @@ class KeycapClickerEngine:
 
     @staticmethod
     def nest_plate_offsets(sizes_wh: Sequence[Tuple[float, float]], gap_mm: float = 3.5, plate_mm: float = 220.0) -> List[Tuple[float, float]]:
-        """Auto-nest rectangular footprints with rectpack (rotation=False) or deterministic row fallback."""
+        """Auto-nest rectangular footprints with built-in MaxRects-BSSF (rotation=False) or deterministic row fallback."""
         if not sizes_wh:
             return []
-        if _rectpack_new is not None:
+        if _maxrects_new is not None:
             try:
                 scale = 10
-                p = _rectpack_new(rotation=False)
+                p = _maxrects_new(rotation=False)
                 for idx, (w, h) in enumerate(sizes_wh):
                     p.add_rect(int(math.ceil((w + gap_mm) * scale)), int(math.ceil((h + gap_mm) * scale)), rid=idx)
                 p.add_bin(int(plate_mm * scale), int(plate_mm * scale), count=4)
@@ -1837,8 +1950,8 @@ class KeycapClickerEngine:
         except Exception:
             pass
         comp_refs = "\n".join(f'        <component objectid="{oid}" />' for oid in emitted_oids)
-        proj_cfg = KeycapClickerEngine._build_live_project_settings(clean_pal)
-        tx, ty = (bed_cx, bed_cy) if proj_cfg else (0.0, 0.0)
+        proj_cfg = None  # Printer-preserving .3MF: never write Metadata/project_settings.config
+        tx, ty = (0.0, 0.0)
         model_xml = (
             '<?xml version="1.0" encoding="UTF-8"?>\n'
             '<model unit="millimeter" xml:lang="en-US" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02" xmlns:m="http://schemas.microsoft.com/3dmanufacturing/material/2015/02">\n'
@@ -1855,8 +1968,7 @@ class KeycapClickerEngine:
             zf.writestr("_rels/.rels", rels_xml)
             zf.writestr("3D/3dmodel.model", model_xml)
             zf.writestr("Metadata/model_settings.config", ms_xml)
-            if proj_cfg:
-                zf.writestr("Metadata/project_settings.config", proj_cfg)
+            # Printer-preserving .3MF: never write Metadata/project_settings.config
         return buf.getvalue()
 
     @staticmethod
@@ -2187,11 +2299,28 @@ class KeycapClickerController:
                 open_e = sum(p["mb"].count_open_edges() for p in parts)
                 tot_tris = sum(p["mb"].triangle_count() for p in parts)
                 raw = KeycapClickerEngine.export_stl_bytes(parts) if fmt == "stl" else KeycapClickerEngine.export_3mf_bytes(parts, pal, title=slug)
+                fname = f"orca_{slug}.{fmt}"
+                export_mode = str(data.get("export_mode") or "download").strip().lower()
+                custom_dir = str(data.get("custom_export_dir") or "").strip()
+                saved_path = ""
+                fallback_note = ""
+                if export_mode == "custom_dir" and custom_dir:
+                    try:
+                        target_dir = os.path.expanduser(custom_dir)
+                        os.makedirs(target_dir, exist_ok=True)
+                        target_path = os.path.join(target_dir, fname)
+                        with open(target_path, "wb") as fh:
+                            fh.write(raw)
+                        saved_path = target_path
+                    except Exception:
+                        fallback_note = " · Folder unavailable, saved via download"
                 resp = {
                     "type": "export_ready", "ok": True,
-                    "filename": f"orca_{slug}.{fmt}",
+                    "filename": fname,
+                    "saved_path": saved_path,
+                    "fallback_note": fallback_note,
                     "mime": "model/stl" if fmt == "stl" else "model/3mf",
-                    "b64": base64.b64encode(raw).decode("ascii"),
+                    "b64": "" if saved_path else base64.b64encode(raw).decode("ascii"),
                     "parts_count": len(parts), "total_tris": tot_tris, "open_edges": open_e,
                     "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1),
                     "engine": ("manifold3d" if (tab == "char_clicker" and m3d is not None) else "native"),
@@ -2411,6 +2540,18 @@ html[data-theme="light"] select option{background:#ffffff !important;color:#1f23
   </div>
 </div>
 
+<div class="card" style="padding:8px 10px;margin-bottom:8px;">
+  <label class="lbl" data-i18n="lbl_expmode">📂 Export Destination (.3MF / .STL)</label>
+  <select id="exportModeSel">
+    <option value="download" data-i18n="opt_expdl">⬇️ Instant Download (Default · Zero Pop-ups)</option>
+    <option value="custom_dir" data-i18n="opt_expdir">📁 Save Directly to Custom Folder</option>
+  </select>
+  <div id="customExportDirWrap" style="display:none;margin-top:6px;">
+    <label class="lbl" data-i18n="lbl_expdir">Custom Export Folder Path</label>
+    <input type="text" id="customExportDir" placeholder="e.g. D:\\3DPrints\\Keycaps or ~/Keycaps">
+    <div style="font-size:10px;color:var(--muted);margin-top:3px;" data-i18n="hint_expdir">Files are saved directly into this folder (falls back to Instant Download if unavailable).</div>
+  </div>
+</div>
 <div class="est-bar" id="kcEstBar">
   <span id="kcEstText">~1.8 g PLA · 1 keycap · 2 colors</span>
   <span class="est-chip">✓ Watertight 0-Error</span>
@@ -2428,13 +2569,13 @@ html[data-theme="light"] select option{background:#ffffff !important;color:#1f23
 
 <script>
 const I18N = {
-  en:{tip_photo:"💡 Rich-gradient photo detected (~{tones} tones → {sel} solid colors): result will have a stylized poster/pop-art look. Increase colors for closer photo fidelity, or use flat-color illustrations.",lbl_liveprev:"🎯 Live Drag Preview (Move Legend / Stem)",btn_center:"🎯 Center",warn_fil:"⚠️ OrcaSlicer has {sys} filament(s), but {sel} colors selected (supports up to 20, e.g. Kobra X / 4× AMS). You can still export .3MF and remap in slicer.",lbl_prsw:"3D-Printed MX Switch (Optional)",opt_swnone:"None (Commercial Cherry MX Switch)",opt_swcomp:"100% Printed Click Switch (Zero Metal · PETG 0.16mm)",opt_swpen:"Printed MX Switch + 10mm Pen Spring (4mm Travel)",btn_swonly:"⚙️ Printed MX Switch",tip_comp:"💡 Tip: Print flat in PETG @ 0.16 mm layer for elastic flex click.",tip_pen:"💡 Tip: Trim any click-pen spring to 10 mm — zero glue, real 4 mm travel!",t_kc:"⌨️ Keycaps",t_ck:"🔘 Fidget Clicker",t_ch:"🐱 Character Clicker",lbl_prof:"Profile",lbl_size:"Size",lbl_batch:"Batch",lbl_shine:"Shine-Through RGB Mode (transparent legend)",lbl_layout:"Clicker Layout",lbl_tex:"Base Texture",lbl_kcloop:"Add Keychain Loop",lbl_nfc:"Add 25 mm NFC Back Recess (on 2×2)",drop_char:"Drop Character PNG / JPG / WebP or click",drop_sub:"Auto BG removal + 2–20 color Face-Down cap + MX stem + base!",lbl_ccols:"Colors (2-20)",lbl_csize:"Cap Width (mm)",lbl_leg:"Legend Text",lbl_icon:"Built-in Icon",lbl_stol:"MX Stem Tol (mm)",lbl_swtol:"Switch Tol (mm)",lbl_reinf:"Reinforced",lbl_ccap:"Keycap",lbl_cleg:"Legend",lbl_cbase:"Clicker Base",btn_3mf:"⬇️ Export Multicolor .3MF",btn_stl:"⬇️ Export .STL",btn_fit:"🔧 Export 1-Click MX Stem Fit Tester (1.5g)"},
-  pt:{tip_photo:"💡 Foto com muitos degradês detectada (~{tones} tons → {sel} cores sólidas): o resultado ficará estilizado (efeito pôster/pop-art). Aumente o nº de cores para mais fidelidade ou use ilustrações de cores chapadas.",lbl_liveprev:"🎯 Preview Interativo (Arraste Legenda / Haste)",btn_center:"🎯 Centralizar",warn_fil:"⚠️ Seu OrcaSlicer tem {sys} filamento(s), mas você escolheu {sel} cores (suporta até 20, ex.: Kobra X / 4× AMS). Você pode exportar o .3MF e mapear no slicer.",lbl_prsw:"Switch MX Impresso em 3D (Opcional)",opt_swnone:"Nenhum (Usar Switch Cherry MX Comercial)",opt_swcomp:"100% Impresso com Clique (Sem Metal · PETG 0,16mm)",opt_swpen:"Switch Impresso + Mola de Caneta 10mm (Curso 4mm)",btn_swonly:"⚙️ Só o Switch MX",tip_comp:"💡 Dica: Imprima em PETG com camada 0,16 mm para maior durabilidade da mola.",tip_pen:"💡 Dica: Corte uma mola de caneta retrátil em 10 mm — sem cola e curso real de 4 mm!",t_kc:"⌨️ Keycaps",t_ck:"🔘 Fidget Clicker",t_ch:"🐱 Clicker Personagem",lbl_prof:"Perfil",lbl_size:"Tamanho",lbl_batch:"Lote",lbl_shine:"Modo Shine-Through RGB (legenda translúcida)",lbl_layout:"Formato Clicker",lbl_tex:"Textura da Base",lbl_kcloop:"Argola de Chaveiro",lbl_nfc:"Rebaixo NFC 25 mm (no 2×2)",drop_char:"Arraste PNG / JPG / WebP do Personagem ou clique",drop_sub:"Remove fundo + tampa 2–20 cores Face-Down + haste MX + base!",lbl_ccols:"Cores (2-20)",lbl_csize:"Largura (mm)",lbl_leg:"Texto / Legenda",lbl_icon:"Ícone Pronto",lbl_stol:"Folga Cruz MX",lbl_swtol:"Folga Switch",lbl_reinf:"Reforçada",lbl_ccap:"Keycap",lbl_cleg:"Legenda",lbl_cbase:"Base Clicker",btn_3mf:"⬇️ Exportar .3MF Multicolor",btn_stl:"⬇️ Exportar .STL",btn_fit:"🔧 Testador de Folga Cruz MX (1,5g)"},
-  es:{tip_photo:"💡 Foto con muchos degradados detectada (~{tones} tonos → {sel} colores sólidos): el resultado tendrá un estilo póster/pop-art. Sube los colores para mayor fidelidad o usa ilustraciones planas.",lbl_liveprev:"🎯 Vista Interactiva (Arrastra Leyenda / Eje)",btn_center:"🎯 Centrar",warn_fil:"⚠️ OrcaSlicer tiene {sys} filamento(s), pero elegiste {sel} colores (hasta 20, ej. Kobra X / 4× AMS). Puedes exportar .3MF y reasignar.",lbl_prsw:"Switch MX Impreso 3D (Opcional)",opt_swnone:"Ninguno (Switch Cherry MX Comercial)",opt_swcomp:"100% Impreso con Clic (Sin Metal · PETG 0.16mm)",opt_swpen:"Switch Impreso + Resorte de Bolígrafo 10mm",btn_swonly:"⚙️ Switch MX Impreso",tip_comp:"💡 Consejo: Imprime en PETG a 0.16 mm para mayor vida útil del clic.",tip_pen:"💡 Consejo: Corta un resorte de bolígrafo a 10 mm — sin pegamento, 4 mm reales.",t_kc:"⌨️ Keycaps",t_ck:"🔘 Fidget Clicker",t_ch:"🐱 Clicker Personaje",lbl_prof:"Perfil",lbl_size:"Tamaño",lbl_batch:"Lote",lbl_shine:"Modo Shine-Through RGB",lbl_layout:"Diseño",lbl_tex:"Textura Base",lbl_kcloop:"Anilla Llavero",lbl_nfc:"Cavidad NFC 25 mm (2×2)",drop_char:"Arrastra PNG / JPG / WebP del Personaje",drop_sub:"Quita fondo + tapa 2–20 colores + vástago MX + base",lbl_ccols:"Colores (2-20)",lbl_csize:"Ancho (mm)",lbl_leg:"Texto",lbl_icon:"Icono",lbl_stol:"Tol. Cruz MX",lbl_swtol:"Tol. Switch",lbl_reinf:"Reforzado",lbl_ccap:"Keycap",lbl_cleg:"Leyenda",lbl_cbase:"Base",btn_3mf:"⬇️ Exportar .3MF Multicolor",btn_stl:"⬇️ Exportar .STL",btn_fit:"🔧 Probador de Holgura MX (1.5g)"},
-  de:{tip_photo:"💡 Foto mit vielen Farbverläufen erkannt (~{tones} Töne → {sel} Vollfarben): Ergebnis wirkt stilisiert (Poster-/Pop-Art-Look). Erhöhe die Farbanzahl für mehr Fototreue.",lbl_liveprev:"🎯 Live-Vorschau (Legende / Schaft ziehen)",btn_center:"🎯 Zentrieren",warn_fil:"⚠️ OrcaSlicer hat {sys} Filament(e), aber {sel} Farben gewählt (bis 20, z. B. Kobra X / 4× AMS). Export trotzdem möglich.",lbl_prsw:"3D-gedruckter MX-Switch (Optional)",opt_swnone:"Keiner (Kommerzieller Cherry MX Switch)",opt_swcomp:"100% Gedruckter Klick-Switch (PETG 0,16mm)",opt_swpen:"Gedruckter MX-Switch + 10mm Kugelschreiberfeder",btn_swonly:"⚙️ MX-Switch drucken",tip_comp:"💡 Tipp: In PETG bei 0,16 mm Schichthöhe drucken für elastischen Klick.",tip_pen:"💡 Tipp: Kugelschreiberfeder auf 10 mm kürzen — kein Kleber, 4 mm Hub.",t_kc:"⌨️ Keycaps",t_ck:"🔘 Fidget Clicker",t_ch:"🐱 Charakter-Clicker",lbl_prof:"Profil",lbl_size:"Größe",lbl_batch:"Serie",lbl_shine:"Shine-Through RGB Modus",lbl_layout:"Layout",lbl_tex:"Basis-Textur",lbl_kcloop:"Schlüsselring",lbl_nfc:"25 mm NFC-Tasche (2×2)",drop_char:"Charakter PNG / JPG / WebP ablegen",drop_sub:"Auto-Freistellung + 2–20 Farben + MX-Schaft + Basis",lbl_ccols:"Farben (2-20)",lbl_csize:"Breite (mm)",lbl_leg:"Beschriftung",lbl_icon:"Symbol",lbl_stol:"MX-Toleranz",lbl_swtol:"Switch-Tol.",lbl_reinf:"Verstärkt",lbl_ccap:"Keycap",lbl_cleg:"Legende",lbl_cbase:"Basis",btn_3mf:"⬇️ Multicolor .3MF exportieren",btn_stl:"⬇️ .STL exportieren",btn_fit:"🔧 MX-Passform-Tester (1,5g)"},
-  fr:{tip_photo:"💡 Photo à forts dégradés détectée (~{tones} tons → {sel} couleurs unies) : rendu stylisé (effet poster/pop-art). Augmentez le nombre de couleurs pour plus de fidélité.",lbl_liveprev:"🎯 Aperçu Interactif (Glisser Légende / Tige)",btn_center:"🎯 Centrer",warn_fil:"⚠️ OrcaSlicer a {sys} filament(s), mais {sel} couleurs choisies (jusqu’à 20, ex. Kobra X / 4× AMS). Export .3MF toujours possible.",lbl_prsw:"Switch MX Imprimé 3D (Optionnel)",opt_swnone:"Aucun (Switch Cherry MX du commerce)",opt_swcomp:"100% Imprimé avec Clic (Sans Métal · PETG 0,16mm)",opt_swpen:"Switch Imprimé + Ressort de Stylo 10mm",btn_swonly:"⚙️ Switch MX Imprimé",tip_comp:"💡 Astuce : Imprimez en PETG à 0,16 mm pour un clic durable.",tip_pen:"💡 Astuce : Coupez un ressort de stylo à 10 mm — sans colle, course 4 mm.",t_kc:"⌨️ Keycaps",t_ck:"🔘 Fidget Clicker",t_ch:"🐱 Clicker Personnage",lbl_prof:"Profil",lbl_size:"Taille",lbl_batch:"Lot",lbl_shine:"Mode Shine-Through RGB",lbl_layout:"Format",lbl_tex:"Texture Base",lbl_kcloop:"Anneau Porte-clé",lbl_nfc:"Logement NFC 25 mm (2×2)",drop_char:"Déposez PNG / JPG / WebP du Personnage",drop_sub:"Détourage auto + capuchon 2–20 couleurs + tige MX + base",lbl_ccols:"Couleurs (2-20)",lbl_csize:"Largeur (mm)",lbl_leg:"Légende",lbl_icon:"Icône",lbl_stol:"Tol. Tige MX",lbl_swtol:"Tol. Switch",lbl_reinf:"Renforcé",lbl_ccap:"Keycap",lbl_cleg:"Légende",lbl_cbase:"Base",btn_3mf:"⬇️ Exporter .3MF Multicouleur",btn_stl:"⬇️ Exporter .STL",btn_fit:"🔧 Testeur d'Ajustement MX (1,5g)"},
-  zh:{tip_photo:"💡 检测到高渐变照片（约 {tones} 种色调 → {sel} 种纯色）：成品将呈波普/海报风格。提高颜色数可更接近原图，或使用纯色插画。",lbl_liveprev:"🎯 实时拖动预览（移动字符 / 轴心）",btn_center:"🎯 居中",warn_fil:"⚠️ 当前 OrcaSlicer 已配置 {sys} 种耗材，但您选择了 {sel} 色（最高 20 色，如 Kobra X / 4× AMS），仍可导出 .3MF 并映射。",lbl_prsw:"3D打印 MX 轴体（可选）",opt_swnone:"无（使用成品 Cherry MX 轴）",opt_swcomp:"100% 全打印发声轴（无金属 · PETG 0.16mm）",opt_swpen:"打印轴体 + 10mm 圆珠笔弹簧（4mm 真实行程）",btn_swonly:"⚙️ 导出打印轴体",tip_comp:"💡 提示：建议 PETG + 0.16 mm 层高平放打印，弹片更耐用。",tip_pen:"💡 提示：剪取 10 mm 按动圆珠笔弹簧即可组装，无需胶水。",t_kc:"⌨️ 机械键帽",t_ck:"🔘 解压按键器",t_ch:"🐱 角色多色按键器",lbl_prof:"高度规格",lbl_size:"尺寸",lbl_batch:"批量",lbl_shine:"RGB 透光字符模式",lbl_layout:"布局",lbl_tex:"底座纹理",lbl_kcloop:"钥匙扣环",lbl_nfc:"25 mm NFC 槽 (2×2)",drop_char:"拖放角色 PNG / JPG / WebP 图片",drop_sub:"自动去背景 + 2–20 色多色键帽 + MX 十字轴 + 底座",lbl_ccols:"颜色数 (2-20)",lbl_csize:"宽度 (mm)",lbl_leg:"字符",lbl_icon:"内置图标",lbl_stol:"十字轴公差",lbl_swtol:"轴体公差",lbl_reinf:"加强",lbl_ccap:"键帽",lbl_cleg:"字符",lbl_cbase:"底座",btn_3mf:"⬇️ 导出多色 .3MF",btn_stl:"⬇️ 导出 .STL",btn_fit:"🔧 MX 十字轴公差测试条 (1.5g)"},
-  ja:{tip_photo:"💡 グラデーションの多い写真を検出（約{tones}色調→{sel}単色）：ポスター/ポップアート風の仕上がりになります。再現度を上げるには色数を増やしてください。",lbl_liveprev:"🎯 ライブドラッグ（文字・軸を自由配置）",btn_center:"🎯 中央へ",warn_fil:"⚠️ OrcaSlicerは {sys} 本設定ですが {sel} 色を選択中（最大20色・Kobra X / 4×AMS等）。そのまま.3MF出力可能です。",lbl_prsw:"3DプリントMXスイッチ（任意）",opt_swnone:"なし（市販Cherry MXスイッチ使用）",opt_swcomp:"100%プリント クリック軸（金属不要・PETG 0.16mm）",opt_swpen:"プリント軸＋ボールペンばね10mm（実4mmストローク）",btn_swonly:"⚙️ MXスイッチ単体出力",tip_comp:"💡 ヒント：PETG・0.16mm積層で造形するとクリック耐久性が上がります。",tip_pen:"💡 ヒント：ノック式ボールペンのばねを10mmにカットして接着不要で組立。",t_kc:"⌨️ キーキャップ",t_ck:"🔘 クリッカー",t_ch:"🐱 キャラクリッカー",lbl_prof:"プロファイル",lbl_size:"サイズ",lbl_batch:"バッチ",lbl_shine:"RGB透過レジェンド",lbl_layout:"レイアウト",lbl_tex:"ベース模様",lbl_kcloop:"キーホルダー輪",lbl_nfc:"25mm NFCポケット(2×2)",drop_char:"キャラ PNG / JPG / WebP をドロップ",drop_sub:"背景自動除去 + 2–5色キャップ + MX軸 + ベース",lbl_ccols:"色数 (2-20)",lbl_csize:"幅 (mm)",lbl_leg:"文字",lbl_icon:"アイコン",lbl_stol:"MX軸公差",lbl_swtol:"スイッチ公差",lbl_reinf:"補強",lbl_ccap:"キャップ",lbl_cleg:"文字",lbl_cbase:"ベース",btn_3mf:"⬇️ マルチカラー .3MF出力",btn_stl:"⬇️ .STL出力",btn_fit:"🔧 MX軸フィットテスター (1.5g)"}
+  en:{lbl_expmode:"📂 Export Destination (.3MF / .STL)",opt_expdl:"⬇️ Instant Download (Default · Zero Pop-ups)",opt_expdir:"📁 Save Directly to Custom Folder",lbl_expdir:"Custom Export Folder Path",hint_expdir:"Files are saved directly into this folder (falls back to Instant Download if unavailable).",tip_photo:"💡 Rich-gradient photo detected (~{tones} tones → {sel} solid colors): result will have a stylized poster/pop-art look. Increase colors for closer photo fidelity, or use flat-color illustrations.",lbl_liveprev:"🎯 Live Drag Preview (Move Legend / Stem)",btn_center:"🎯 Center",warn_fil:"⚠️ OrcaSlicer has {sys} filament(s), but {sel} colors selected (supports up to 20, e.g. Kobra X / 4× AMS). You can still export .3MF and remap in slicer.",lbl_prsw:"3D-Printed MX Switch (Optional)",opt_swnone:"None (Commercial Cherry MX Switch)",opt_swcomp:"100% Printed Click Switch (Zero Metal · PETG 0.16mm)",opt_swpen:"Printed MX Switch + 10mm Pen Spring (4mm Travel)",btn_swonly:"⚙️ Printed MX Switch",tip_comp:"💡 Tip: Print flat in PETG @ 0.16 mm layer for elastic flex click.",tip_pen:"💡 Tip: Trim any click-pen spring to 10 mm — zero glue, real 4 mm travel!",t_kc:"⌨️ Keycaps",t_ck:"🔘 Fidget Clicker",t_ch:"🐱 Character Clicker",lbl_prof:"Profile",lbl_size:"Size",lbl_batch:"Batch",lbl_shine:"Shine-Through RGB Mode (transparent legend)",lbl_layout:"Clicker Layout",lbl_tex:"Base Texture",lbl_kcloop:"Add Keychain Loop",lbl_nfc:"Add 25 mm NFC Back Recess (on 2×2)",drop_char:"Drop Character PNG / JPG / WebP or click",drop_sub:"Auto BG removal + 2–20 color Face-Down cap + MX stem + base!",lbl_ccols:"Colors (2-20)",lbl_csize:"Cap Width (mm)",lbl_leg:"Legend Text",lbl_icon:"Built-in Icon",lbl_stol:"MX Stem Tol (mm)",lbl_swtol:"Switch Tol (mm)",lbl_reinf:"Reinforced",lbl_ccap:"Keycap",lbl_cleg:"Legend",lbl_cbase:"Clicker Base",btn_3mf:"⬇️ Export Multicolor .3MF",btn_stl:"⬇️ Export .STL",btn_fit:"🔧 Export 1-Click MX Stem Fit Tester (1.5g)"},
+  pt:{lbl_expmode:"📂 Pasta de Destino (.3MF / .STL)",opt_expdl:"⬇️ Download Instantâneo (Padrão · Sem Pop-ups)",opt_expdir:"📁 Salvar Direto em Pasta Personalizada",lbl_expdir:"Caminho da Pasta Destino",hint_expdir:"Os arquivos são salvos direto nessa pasta (volta para Download Instantâneo se indisponível).",tip_photo:"💡 Foto com muitos degradês detectada (~{tones} tons → {sel} cores sólidas): o resultado ficará estilizado (efeito pôster/pop-art). Aumente o nº de cores para mais fidelidade ou use ilustrações de cores chapadas.",lbl_liveprev:"🎯 Preview Interativo (Arraste Legenda / Haste)",btn_center:"🎯 Centralizar",warn_fil:"⚠️ Seu OrcaSlicer tem {sys} filamento(s), mas você escolheu {sel} cores (suporta até 20, ex.: Kobra X / 4× AMS). Você pode exportar o .3MF e mapear no slicer.",lbl_prsw:"Switch MX Impresso em 3D (Opcional)",opt_swnone:"Nenhum (Usar Switch Cherry MX Comercial)",opt_swcomp:"100% Impresso com Clique (Sem Metal · PETG 0,16mm)",opt_swpen:"Switch Impresso + Mola de Caneta 10mm (Curso 4mm)",btn_swonly:"⚙️ Só o Switch MX",tip_comp:"💡 Dica: Imprima em PETG com camada 0,16 mm para maior durabilidade da mola.",tip_pen:"💡 Dica: Corte uma mola de caneta retrátil em 10 mm — sem cola e curso real de 4 mm!",t_kc:"⌨️ Keycaps",t_ck:"🔘 Fidget Clicker",t_ch:"🐱 Clicker Personagem",lbl_prof:"Perfil",lbl_size:"Tamanho",lbl_batch:"Lote",lbl_shine:"Modo Shine-Through RGB (legenda translúcida)",lbl_layout:"Formato Clicker",lbl_tex:"Textura da Base",lbl_kcloop:"Argola de Chaveiro",lbl_nfc:"Rebaixo NFC 25 mm (no 2×2)",drop_char:"Arraste PNG / JPG / WebP do Personagem ou clique",drop_sub:"Remove fundo + tampa 2–20 cores Face-Down + haste MX + base!",lbl_ccols:"Cores (2-20)",lbl_csize:"Largura (mm)",lbl_leg:"Texto / Legenda",lbl_icon:"Ícone Pronto",lbl_stol:"Folga Cruz MX",lbl_swtol:"Folga Switch",lbl_reinf:"Reforçada",lbl_ccap:"Keycap",lbl_cleg:"Legenda",lbl_cbase:"Base Clicker",btn_3mf:"⬇️ Exportar .3MF Multicolor",btn_stl:"⬇️ Exportar .STL",btn_fit:"🔧 Testador de Folga Cruz MX (1,5g)"},
+  es:{lbl_expmode:"📂 Carpeta de Destino (.3MF / .STL)",opt_expdl:"⬇️ Descarga Instantánea (Predeterminado)",opt_expdir:"📁 Guardar en Carpeta Personalizada",lbl_expdir:"Ruta de la Carpeta Destino",hint_expdir:"Los archivos se guardan directamente en esta carpeta (vuelve a Descarga Instantánea si falla).",tip_photo:"💡 Foto con muchos degradados detectada (~{tones} tonos → {sel} colores sólidos): el resultado tendrá un estilo póster/pop-art. Sube los colores para mayor fidelidad o usa ilustraciones planas.",lbl_liveprev:"🎯 Vista Interactiva (Arrastra Leyenda / Eje)",btn_center:"🎯 Centrar",warn_fil:"⚠️ OrcaSlicer tiene {sys} filamento(s), pero elegiste {sel} colores (hasta 20, ej. Kobra X / 4× AMS). Puedes exportar .3MF y reasignar.",lbl_prsw:"Switch MX Impreso 3D (Opcional)",opt_swnone:"Ninguno (Switch Cherry MX Comercial)",opt_swcomp:"100% Impreso con Clic (Sin Metal · PETG 0.16mm)",opt_swpen:"Switch Impreso + Resorte de Bolígrafo 10mm",btn_swonly:"⚙️ Switch MX Impreso",tip_comp:"💡 Consejo: Imprime en PETG a 0.16 mm para mayor vida útil del clic.",tip_pen:"💡 Consejo: Corta un resorte de bolígrafo a 10 mm — sin pegamento, 4 mm reales.",t_kc:"⌨️ Keycaps",t_ck:"🔘 Fidget Clicker",t_ch:"🐱 Clicker Personaje",lbl_prof:"Perfil",lbl_size:"Tamaño",lbl_batch:"Lote",lbl_shine:"Modo Shine-Through RGB",lbl_layout:"Diseño",lbl_tex:"Textura Base",lbl_kcloop:"Anilla Llavero",lbl_nfc:"Cavidad NFC 25 mm (2×2)",drop_char:"Arrastra PNG / JPG / WebP del Personaje",drop_sub:"Quita fondo + tapa 2–20 colores + vástago MX + base",lbl_ccols:"Colores (2-20)",lbl_csize:"Ancho (mm)",lbl_leg:"Texto",lbl_icon:"Icono",lbl_stol:"Tol. Cruz MX",lbl_swtol:"Tol. Switch",lbl_reinf:"Reforzado",lbl_ccap:"Keycap",lbl_cleg:"Leyenda",lbl_cbase:"Base",btn_3mf:"⬇️ Exportar .3MF Multicolor",btn_stl:"⬇️ Exportar .STL",btn_fit:"🔧 Probador de Holgura MX (1.5g)"},
+  de:{lbl_expmode:"📂 Zielordner (.3MF / .STL)",opt_expdl:"⬇️ Sofort-Download (Standard · Keine Pop-ups)",opt_expdir:"📁 Direkt in eigenen Ordner speichern",lbl_expdir:"Benutzerdefinierter Ordnerpfad",hint_expdir:"Dateien werden direkt in diesem Ordner gespeichert (Fallback auf Sofort-Download bei Fehler).",tip_photo:"💡 Foto mit vielen Farbverläufen erkannt (~{tones} Töne → {sel} Vollfarben): Ergebnis wirkt stilisiert (Poster-/Pop-Art-Look). Erhöhe die Farbanzahl für mehr Fototreue.",lbl_liveprev:"🎯 Live-Vorschau (Legende / Schaft ziehen)",btn_center:"🎯 Zentrieren",warn_fil:"⚠️ OrcaSlicer hat {sys} Filament(e), aber {sel} Farben gewählt (bis 20, z. B. Kobra X / 4× AMS). Export trotzdem möglich.",lbl_prsw:"3D-gedruckter MX-Switch (Optional)",opt_swnone:"Keiner (Kommerzieller Cherry MX Switch)",opt_swcomp:"100% Gedruckter Klick-Switch (PETG 0,16mm)",opt_swpen:"Gedruckter MX-Switch + 10mm Kugelschreiberfeder",btn_swonly:"⚙️ MX-Switch drucken",tip_comp:"💡 Tipp: In PETG bei 0,16 mm Schichthöhe drucken für elastischen Klick.",tip_pen:"💡 Tipp: Kugelschreiberfeder auf 10 mm kürzen — kein Kleber, 4 mm Hub.",t_kc:"⌨️ Keycaps",t_ck:"🔘 Fidget Clicker",t_ch:"🐱 Charakter-Clicker",lbl_prof:"Profil",lbl_size:"Größe",lbl_batch:"Serie",lbl_shine:"Shine-Through RGB Modus",lbl_layout:"Layout",lbl_tex:"Basis-Textur",lbl_kcloop:"Schlüsselring",lbl_nfc:"25 mm NFC-Tasche (2×2)",drop_char:"Charakter PNG / JPG / WebP ablegen",drop_sub:"Auto-Freistellung + 2–20 Farben + MX-Schaft + Basis",lbl_ccols:"Farben (2-20)",lbl_csize:"Breite (mm)",lbl_leg:"Beschriftung",lbl_icon:"Symbol",lbl_stol:"MX-Toleranz",lbl_swtol:"Switch-Tol.",lbl_reinf:"Verstärkt",lbl_ccap:"Keycap",lbl_cleg:"Legende",lbl_cbase:"Basis",btn_3mf:"⬇️ Multicolor .3MF exportieren",btn_stl:"⬇️ .STL exportieren",btn_fit:"🔧 MX-Passform-Tester (1,5g)"},
+  fr:{lbl_expmode:"📂 Dossier de Destination (.3MF / .STL)",opt_expdl:"⬇️ Téléchargement Instantané (Par défaut)",opt_expdir:"📁 Enregistrer dans un Dossier Personnalisé",lbl_expdir:"Chemin du Dossier Cible",hint_expdir:"Les fichiers sont enregistrés directement dans ce dossier (repli sur Téléchargement Instantané si indisponible).",tip_photo:"💡 Photo à forts dégradés détectée (~{tones} tons → {sel} couleurs unies) : rendu stylisé (effet poster/pop-art). Augmentez le nombre de couleurs pour plus de fidélité.",lbl_liveprev:"🎯 Aperçu Interactif (Glisser Légende / Tige)",btn_center:"🎯 Centrer",warn_fil:"⚠️ OrcaSlicer a {sys} filament(s), mais {sel} couleurs choisies (jusqu’à 20, ex. Kobra X / 4× AMS). Export .3MF toujours possible.",lbl_prsw:"Switch MX Imprimé 3D (Optionnel)",opt_swnone:"Aucun (Switch Cherry MX du commerce)",opt_swcomp:"100% Imprimé avec Clic (Sans Métal · PETG 0,16mm)",opt_swpen:"Switch Imprimé + Ressort de Stylo 10mm",btn_swonly:"⚙️ Switch MX Imprimé",tip_comp:"💡 Astuce : Imprimez en PETG à 0,16 mm pour un clic durable.",tip_pen:"💡 Astuce : Coupez un ressort de stylo à 10 mm — sans colle, course 4 mm.",t_kc:"⌨️ Keycaps",t_ck:"🔘 Fidget Clicker",t_ch:"🐱 Clicker Personnage",lbl_prof:"Profil",lbl_size:"Taille",lbl_batch:"Lot",lbl_shine:"Mode Shine-Through RGB",lbl_layout:"Format",lbl_tex:"Texture Base",lbl_kcloop:"Anneau Porte-clé",lbl_nfc:"Logement NFC 25 mm (2×2)",drop_char:"Déposez PNG / JPG / WebP du Personnage",drop_sub:"Détourage auto + capuchon 2–20 couleurs + tige MX + base",lbl_ccols:"Couleurs (2-20)",lbl_csize:"Largeur (mm)",lbl_leg:"Légende",lbl_icon:"Icône",lbl_stol:"Tol. Tige MX",lbl_swtol:"Tol. Switch",lbl_reinf:"Renforcé",lbl_ccap:"Keycap",lbl_cleg:"Légende",lbl_cbase:"Base",btn_3mf:"⬇️ Exporter .3MF Multicouleur",btn_stl:"⬇️ Exporter .STL",btn_fit:"🔧 Testeur d'Ajustement MX (1,5g)"},
+  zh:{lbl_expmode:"📂 导出目标文件夹 (.3MF / .STL)",opt_expdl:"⬇️ 即时下载（默认 · 无弹窗）",opt_expdir:"📁 直接保存到自定义文件夹",lbl_expdir:"自定义文件夹路径",hint_expdir:"文件将直接保存到此文件夹（若不可用则自动回退为即时下载）。",tip_photo:"💡 检测到高渐变照片（约 {tones} 种色调 → {sel} 种纯色）：成品将呈波普/海报风格。提高颜色数可更接近原图，或使用纯色插画。",lbl_liveprev:"🎯 实时拖动预览（移动字符 / 轴心）",btn_center:"🎯 居中",warn_fil:"⚠️ 当前 OrcaSlicer 已配置 {sys} 种耗材，但您选择了 {sel} 色（最高 20 色，如 Kobra X / 4× AMS），仍可导出 .3MF 并映射。",lbl_prsw:"3D打印 MX 轴体（可选）",opt_swnone:"无（使用成品 Cherry MX 轴）",opt_swcomp:"100% 全打印发声轴（无金属 · PETG 0.16mm）",opt_swpen:"打印轴体 + 10mm 圆珠笔弹簧（4mm 真实行程）",btn_swonly:"⚙️ 导出打印轴体",tip_comp:"💡 提示：建议 PETG + 0.16 mm 层高平放打印，弹片更耐用。",tip_pen:"💡 提示：剪取 10 mm 按动圆珠笔弹簧即可组装，无需胶水。",t_kc:"⌨️ 机械键帽",t_ck:"🔘 解压按键器",t_ch:"🐱 角色多色按键器",lbl_prof:"高度规格",lbl_size:"尺寸",lbl_batch:"批量",lbl_shine:"RGB 透光字符模式",lbl_layout:"布局",lbl_tex:"底座纹理",lbl_kcloop:"钥匙扣环",lbl_nfc:"25 mm NFC 槽 (2×2)",drop_char:"拖放角色 PNG / JPG / WebP 图片",drop_sub:"自动去背景 + 2–20 色多色键帽 + MX 十字轴 + 底座",lbl_ccols:"颜色数 (2-20)",lbl_csize:"宽度 (mm)",lbl_leg:"字符",lbl_icon:"内置图标",lbl_stol:"十字轴公差",lbl_swtol:"轴体公差",lbl_reinf:"加强",lbl_ccap:"键帽",lbl_cleg:"字符",lbl_cbase:"底座",btn_3mf:"⬇️ 导出多色 .3MF",btn_stl:"⬇️ 导出 .STL",btn_fit:"🔧 MX 十字轴公差测试条 (1.5g)"},
+  ja:{lbl_expmode:"📂 出力先フォルダ (.3MF / .STL)",opt_expdl:"⬇️ 即時ダウンロード（標準・ポップアップなし）",opt_expdir:"📁 指定フォルダへ直接保存",lbl_expdir:"保存先フォルダパス",hint_expdir:"ファイルはこのフォルダに直接保存されます（利用不可時は即時ダウンロードに自動切替）。",tip_photo:"💡 グラデーションの多い写真を検出（約{tones}色調→{sel}単色）：ポスター/ポップアート風の仕上がりになります。再現度を上げるには色数を増やしてください。",lbl_liveprev:"🎯 ライブドラッグ（文字・軸を自由配置）",btn_center:"🎯 中央へ",warn_fil:"⚠️ OrcaSlicerは {sys} 本設定ですが {sel} 色を選択中（最大20色・Kobra X / 4×AMS等）。そのまま.3MF出力可能です。",lbl_prsw:"3DプリントMXスイッチ（任意）",opt_swnone:"なし（市販Cherry MXスイッチ使用）",opt_swcomp:"100%プリント クリック軸（金属不要・PETG 0.16mm）",opt_swpen:"プリント軸＋ボールペンばね10mm（実4mmストローク）",btn_swonly:"⚙️ MXスイッチ単体出力",tip_comp:"💡 ヒント：PETG・0.16mm積層で造形するとクリック耐久性が上がります。",tip_pen:"💡 ヒント：ノック式ボールペンのばねを10mmにカットして接着不要で組立。",t_kc:"⌨️ キーキャップ",t_ck:"🔘 クリッカー",t_ch:"🐱 キャラクリッカー",lbl_prof:"プロファイル",lbl_size:"サイズ",lbl_batch:"バッチ",lbl_shine:"RGB透過レジェンド",lbl_layout:"レイアウト",lbl_tex:"ベース模様",lbl_kcloop:"キーホルダー輪",lbl_nfc:"25mm NFCポケット(2×2)",drop_char:"キャラ PNG / JPG / WebP をドロップ",drop_sub:"背景自動除去 + 2–5色キャップ + MX軸 + ベース",lbl_ccols:"色数 (2-20)",lbl_csize:"幅 (mm)",lbl_leg:"文字",lbl_icon:"アイコン",lbl_stol:"MX軸公差",lbl_swtol:"スイッチ公差",lbl_reinf:"補強",lbl_ccap:"キャップ",lbl_cleg:"文字",lbl_cbase:"ベース",btn_3mf:"⬇️ マルチカラー .3MF出力",btn_stl:"⬇️ .STL出力",btn_fit:"🔧 MX軸フィットテスター (1.5g)"}
 };
 
 let activeTab = "keycap";
@@ -2730,7 +2871,7 @@ function drawLivePreview(){
   if (lbl) lbl.textContent = "X: " + dragState.dx_mm.toFixed(1) + " mm · Y: " + dragState.dy_mm.toFixed(1) + " mm · " + Math.round(dragState.scale*100) + "%";
   updateCharFilWarn();
 }
-function sendMsg(o){ if (window.orca && typeof window.orca.postMessage === "function") window.orca.postMessage(JSON.stringify(o)); }
+function sendMsg(o){ try{if(o && o.action==="export"){const _es=document.getElementById("exportModeSel");const _ed=document.getElementById("customExportDir");if(_es)o.export_mode=_es.value;if(_ed)o.custom_export_dir=_ed.value.trim();}}catch(_){} if (window.orca && typeof window.orca.postMessage === "function") window.orca.postMessage(JSON.stringify(o)); }
 function showStatus(m, err){ const b = document.getElementById("statusBox"); b.className = "status " + (err ? "err" : "ok"); b.textContent = m; }
 function applyLang(lc){ const d = I18N[lc] || I18N.en; document.querySelectorAll("[data-i18n]").forEach(el => { const k = el.getAttribute("data-i18n"); if (d[k]) el.textContent = d[k]; }); if (typeof updateSwTip === "function") updateSwTip(); }
 
@@ -2858,13 +2999,16 @@ function onHostMessage(raw){
     if (!d.silent) showStatus("✅ Character cutout ready (" + d.width + "×" + d.height + " px · BG removed). Click Export .3MF!", false);
   }
   else if (d.type === "export_ready" && d.ok) {
-    const bin = atob(d.b64); const bytes = new Uint8Array(bin.length);
-    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-    const url = URL.createObjectURL(new Blob([bytes], {type: d.mime}));
-    const a = document.createElement("a"); a.href = url; a.download = d.filename;
-    document.body.appendChild(a); a.click(); document.body.removeChild(a);
-    setTimeout(() => URL.revokeObjectURL(url), 4000);
-    showStatus("✅ " + d.filename + " (" + d.parts_count + " parts · " + d.total_tris.toLocaleString() + " tris · " + d.open_edges + " open edges" + (d.engine === "manifold3d" ? " · manifold3d" : "") + " · " + d.elapsed_ms + " ms)", false);
+    if (!d.saved_path && d.b64) {
+      const bin = atob(d.b64); const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      const url = URL.createObjectURL(new Blob([bytes], {type: d.mime}));
+      const a = document.createElement("a"); a.href = url; a.download = d.filename;
+      document.body.appendChild(a); a.click(); document.body.removeChild(a);
+      setTimeout(() => URL.revokeObjectURL(url), 4000);
+    }
+    const where = d.saved_path ? (" → " + d.saved_path) : (d.fallback_note || "");
+    showStatus("✅ " + d.filename + where + " (" + d.parts_count + " parts · " + d.total_tris.toLocaleString() + " tris · " + d.open_edges + " open edges" + (d.engine === "manifold3d" ? " · manifold3d" : "") + " · " + d.elapsed_ms + " ms)", false);
   } else if (d.type === "error") showStatus("⚠️ " + d.message, true);
 }
 if (window.orca && typeof window.orca.onMessage === "function") window.orca.onMessage(onHostMessage);
@@ -2890,6 +3034,25 @@ ls.onchange = () => { applyLang(ls.value); drawLivePreview(); };
   }
   apply(cur);
   btn.onclick = () => apply(modes[(modes.indexOf(cur) + 1) % modes.length]);
+})();
+(function initExportDir(){
+  const sel = document.getElementById("exportModeSel");
+  const inp = document.getElementById("customExportDir");
+  const wrap = document.getElementById("customExportDirWrap");
+  if (!sel || !inp || !wrap) return;
+  try {
+    const m = localStorage.getItem("orca_kc_export_mode");
+    const dir = localStorage.getItem("orca_kc_export_dir");
+    if (m === "download" || m === "custom_dir") sel.value = m;
+    if (dir) inp.value = dir;
+  } catch(_){}
+  function sync(){
+    wrap.style.display = (sel.value === "custom_dir") ? "block" : "none";
+    try { localStorage.setItem("orca_kc_export_mode", sel.value); localStorage.setItem("orca_kc_export_dir", inp.value.trim()); } catch(_){}
+  }
+  sync();
+  sel.addEventListener("change", sync);
+  inp.addEventListener("input", sync);
 })();
 (function initKcDrag(){
   const bci = document.getElementById("btnClrIcon");
